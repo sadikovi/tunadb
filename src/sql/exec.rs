@@ -557,7 +557,8 @@ impl Iterator for RowIter {
                 Ok(ExprEvalResult::Bool(true)) => {
                   return Some(Ok(row));
                 },
-                Ok(ExprEvalResult::Bool(false)) => {
+                // A NULL predicate does not pass the row (SQL_SEMANTICS.md section 2.7).
+                Ok(ExprEvalResult::Bool(false)) | Ok(ExprEvalResult::Null) => {
                   continue;
                 },
                 Ok(res) => {
@@ -1400,6 +1401,20 @@ mod tests {
     let mut iter = RowIter::filter(
       Rc::new(expr),
       vec_iter(vec![int_row(1), int_row(2), int_row(3)]),
+    );
+    assert_eq!(row_val(iter.next()), 2);
+    assert!(iter.next().is_none());
+  }
+
+  #[test]
+  fn test_row_iter_filter_excludes_null_predicate() {
+    // `a = 2` is NULL for the NULL row: it is dropped like a false one instead of failing.
+    let table = make_table(vec![Field::new("a".to_string(), Type::INT, true)]);
+    let expr = equals(col_ref(table, 0), int(2));
+    let null_row = Row::new(1); // all fields start as NULL
+    let mut iter = RowIter::filter(
+      Rc::new(expr),
+      vec_iter(vec![int_row(1), null_row, int_row(2)]),
     );
     assert_eq!(row_val(iter.next()), 2);
     assert!(iter.next().is_none());

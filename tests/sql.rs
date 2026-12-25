@@ -190,6 +190,24 @@ fn test_select_with_where() {
 }
 
 #[test]
+fn test_select_where_null_predicate_excludes_row() {
+  // Rows where the predicate is NULL are excluded, like rows where it is false.
+  let mut db = setup();
+  query_txn_commit(&mut db, &[
+    "CREATE TABLE t (a INT)",
+    "INSERT INTO t VALUES (1)",
+    "INSERT INTO t VALUES (NULL)",
+    "INSERT INTO t VALUES (3)",
+  ]);
+  let rows = query(&mut db, "SELECT a FROM t WHERE a > 1");
+  assert_rows(&rows, &[&[Val::Int(3)]]);
+  let rows = query(&mut db, "SELECT a FROM t WHERE NOT (a > 1)");
+  assert_rows(&rows, &[&[Val::Int(1)]]);
+  let rows = query(&mut db, "SELECT a FROM t WHERE a IS NULL");
+  assert_rows(&rows, &[&[Val::Null]]);
+}
+
+#[test]
 fn test_select_with_limit() {
   let mut db = setup();
   query_txn_commit(&mut db, &[
