@@ -968,10 +968,10 @@ fn test_case_when_err_incompatible_branch_types() {
 //=====================================
 
 #[test]
-fn test_order_by_not_supported_yet() {
+fn test_order_by_parse_error_still_reported() {
   let mut db = setup();
   query(&mut db, "CREATE TABLE t (a INT)");
-  query_err(&mut db, "SELECT a FROM t ORDER BY a DESC NULLS LAST", "ORDER BY is not supported");
+  query_err(&mut db, "SELECT a FROM t ORDER BY a NULLS", "Expected FIRST or LAST after NULLS");
 }
 
 #[test]
@@ -1098,4 +1098,257 @@ fn test_insert_select_reordered_columns_with_widening() {
       &[Val::BigInt(3), Val::Int(30)],
     ]
   );
+}
+
+//==========
+// ORDER BY
+//==========
+
+// Table t(a INT, b TEXT) with a NULL, duplicate keys, and rows inserted out of order.
+fn setup_sortable() -> Database {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT, b TEXT)");
+  query(
+    &mut db,
+    "INSERT INTO t VALUES (2, 'x'), (NULL, 'n'), (1, 'z'), (3, 'y'), (1, 'a')"
+  );
+  db
+}
+
+#[test]
+fn test_order_by_default_is_ascending_nulls_last() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a, b FROM t ORDER BY a, b");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::Int(1), Val::Text("a")],
+      &[Val::Int(1), Val::Text("z")],
+      &[Val::Int(2), Val::Text("x")],
+      &[Val::Int(3), Val::Text("y")],
+      &[Val::Null, Val::Text("n")],
+    ]
+  );
+}
+
+#[test]
+fn test_order_by_desc_default_is_nulls_first() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a FROM t ORDER BY a DESC");
+  assert_rows(
+    &rows,
+    &[&[Val::Null], &[Val::Int(3)], &[Val::Int(2)], &[Val::Int(1)], &[Val::Int(1)]]
+  );
+}
+
+#[test]
+fn test_order_by_explicit_nulls_placement() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a FROM t ORDER BY a NULLS FIRST");
+  assert_rows(
+    &rows,
+    &[&[Val::Null], &[Val::Int(1)], &[Val::Int(1)], &[Val::Int(2)], &[Val::Int(3)]]
+  );
+  let rows = query(&mut db, "SELECT a FROM t ORDER BY a DESC NULLS LAST");
+  assert_rows(
+    &rows,
+    &[&[Val::Int(3)], &[Val::Int(2)], &[Val::Int(1)], &[Val::Int(1)], &[Val::Null]]
+  );
+}
+
+#[test]
+fn test_order_by_multiple_keys_and_directions() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a, b FROM t WHERE a IS NOT NULL ORDER BY a DESC, b DESC");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::Int(3), Val::Text("y")],
+      &[Val::Int(2), Val::Text("x")],
+      &[Val::Int(1), Val::Text("z")],
+      &[Val::Int(1), Val::Text("a")],
+    ]
+  );
+}
+
+#[test]
+fn test_order_by_text() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT b FROM t ORDER BY b");
+  assert_rows(
+    &rows,
+    &[&[Val::Text("a")], &[Val::Text("n")], &[Val::Text("x")], &[Val::Text("y")], &[Val::Text("z")]]
+  );
+}
+
+#[test]
+fn test_order_by_alias() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT b AS name FROM t WHERE a = 1 ORDER BY name DESC");
+  assert_rows(&rows, &[&[Val::Text("z")], &[Val::Text("a")]]);
+}
+
+#[test]
+fn test_order_by_position() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT b, a FROM t WHERE a IS NOT NULL ORDER BY 2 DESC, 1");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::Text("y"), Val::Int(3)],
+      &[Val::Text("x"), Val::Int(2)],
+      &[Val::Text("a"), Val::Int(1)],
+      &[Val::Text("z"), Val::Int(1)],
+    ]
+  );
+}
+
+#[test]
+fn test_order_by_column_that_is_not_selected() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT b FROM t ORDER BY a, b");
+  assert_rows(
+    &rows,
+    &[&[Val::Text("a")], &[Val::Text("z")], &[Val::Text("x")], &[Val::Text("y")], &[Val::Text("n")]]
+  );
+}
+
+#[test]
+fn test_order_by_position_and_not_selected_column() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a + 10 AS x FROM t WHERE a IS NOT NULL ORDER BY 1 DESC, b");
+  assert_rows(&rows, &[&[Val::Int(13)], &[Val::Int(12)], &[Val::Int(11)], &[Val::Int(11)]]);
+}
+
+#[test]
+fn test_order_by_expression() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a FROM t WHERE a IS NOT NULL ORDER BY 0 - a, b");
+  assert_rows(&rows, &[&[Val::Int(3)], &[Val::Int(2)], &[Val::Int(1)], &[Val::Int(1)]]);
+}
+
+#[test]
+fn test_order_by_with_limit() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "SELECT a, b FROM t ORDER BY a DESC, b LIMIT 2");
+  assert_rows(&rows, &[&[Val::Null, Val::Text("n")], &[Val::Int(3), Val::Text("y")]]);
+}
+
+#[test]
+fn test_order_by_in_subquery() {
+  let mut db = setup_sortable();
+  let rows = query(
+    &mut db,
+    "SELECT b FROM (SELECT b, a FROM t WHERE a IS NOT NULL ORDER BY a DESC, b) s LIMIT 3"
+  );
+  assert_rows(&rows, &[&[Val::Text("y")], &[Val::Text("x")], &[Val::Text("a")]]);
+}
+
+#[test]
+fn test_order_by_over_subquery() {
+  let mut db = setup_sortable();
+  let rows = query(
+    &mut db,
+    "SELECT * FROM (SELECT b, a FROM t) s WHERE a IS NOT NULL ORDER BY b DESC LIMIT 2"
+  );
+  assert_rows(
+    &rows,
+    &[&[Val::Text("z"), Val::Int(1)], &[Val::Text("y"), Val::Int(3)]]
+  );
+}
+
+#[test]
+fn test_order_by_empty_table() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  assert_rows(&query(&mut db, "SELECT a FROM t ORDER BY a"), &[]);
+}
+
+#[test]
+fn test_order_by_without_from() {
+  let mut db = setup();
+  assert_rows(&query(&mut db, "SELECT 1 AS x ORDER BY 1"), &[&[Val::Int(1)]]);
+}
+
+#[test]
+fn test_order_by_insert_select_keeps_order() {
+  let mut db = setup_sortable();
+  query(&mut db, "CREATE TABLE sorted (a BIGINT, b TEXT)");
+  query(&mut db, "INSERT INTO sorted SELECT a, b FROM t WHERE a IS NOT NULL ORDER BY a DESC, b");
+  let rows = query(&mut db, "SELECT a, b FROM sorted");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::BigInt(3), Val::Text("y")],
+      &[Val::BigInt(2), Val::Text("x")],
+      &[Val::BigInt(1), Val::Text("a")],
+      &[Val::BigInt(1), Val::Text("z")],
+    ]
+  );
+}
+
+#[test]
+fn test_order_by_numeric_types() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE n (i BIGINT, f FLOAT, d DOUBLE, t BOOL)");
+  query(&mut db, "INSERT INTO n VALUES (CAST(5 AS BIGINT), CAST(2.5 AS FLOAT), 0.5, true)");
+  query(&mut db, "INSERT INTO n VALUES (CAST(-7 AS BIGINT), CAST(-1.5 AS FLOAT), -0.5, false)");
+  query(&mut db, "INSERT INTO n VALUES (9000000000, CAST(0.0 AS FLOAT), 100.0, true)");
+  let rows = query(&mut db, "SELECT i FROM n ORDER BY i");
+  assert_rows(&rows, &[&[Val::BigInt(-7)], &[Val::BigInt(5)], &[Val::BigInt(9000000000)]]);
+  let rows = query(&mut db, "SELECT f FROM n ORDER BY f DESC");
+  assert_rows(&rows, &[&[Val::Float(2.5)], &[Val::Float(0.0)], &[Val::Float(-1.5)]]);
+  let rows = query(&mut db, "SELECT d FROM n ORDER BY d");
+  assert_rows(&rows, &[&[Val::Double(-0.5)], &[Val::Double(0.5)], &[Val::Double(100.0)]]);
+  let rows = query(&mut db, "SELECT i FROM n ORDER BY t, i DESC");
+  assert_rows(&rows, &[&[Val::BigInt(-7)], &[Val::BigInt(9000000000)], &[Val::BigInt(5)]]);
+}
+
+#[test]
+fn test_order_by_nan_is_greatest() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE d (x DOUBLE)");
+  query(
+    &mut db,
+    "INSERT INTO d VALUES (1.5), (CAST('NaN' AS DOUBLE)), (-3.0), (NULL), (CAST('NaN' AS DOUBLE))"
+  );
+  let rows = query(&mut db, "SELECT x FROM d WHERE x IS NOT NULL ORDER BY x");
+  assert_eq!(rows.len(), 4);
+  assert_eq!(rows[0].get_f64(0), -3.0);
+  assert_eq!(rows[1].get_f64(0), 1.5);
+  assert!(rows[2].get_f64(0).is_nan());
+  assert!(rows[3].get_f64(0).is_nan());
+  // NULLs are larger than NaN by default, and come first when descending.
+  let rows = query(&mut db, "SELECT x FROM d ORDER BY x DESC");
+  assert!(rows[0].is_null(0));
+  assert!(rows[1].get_f64(0).is_nan());
+  assert!(rows[2].get_f64(0).is_nan());
+  assert_eq!(rows[3].get_f64(0), 1.5);
+  assert_eq!(rows[4].get_f64(0), -3.0);
+}
+
+#[test]
+fn test_order_by_runtime_error_in_key() {
+  let mut db = setup_sortable();
+  query_err(&mut db, "SELECT a FROM t ORDER BY a / (a - a)", "Division by zero");
+}
+
+#[test]
+fn test_order_by_explain() {
+  let mut db = setup_sortable();
+  let rows = query(&mut db, "EXPLAIN SELECT b FROM t ORDER BY a DESC");
+  let lines: Vec<String> = rows.iter().map(|r| r.get_str(0).to_string()).collect();
+  assert_eq!(lines[0], "Project(b:1:TEXT)");
+  assert_eq!(lines[1], "+- Sort(a:0:INT DESC NULLS FIRST)");
+  assert_eq!(lines[2], "   +- SeqScan(default.t)");
+}
+
+#[test]
+fn test_order_by_errors() {
+  let mut db = setup_sortable();
+  query_err(&mut db, "SELECT a FROM t ORDER BY zzz", "Unknown expressions found");
+  query_err(&mut db, "SELECT a FROM t ORDER BY 2", "ORDER BY position 2 is not in select list");
+  query_err(&mut db, "SELECT a FROM t ORDER BY 0", "ORDER BY position 0 is not in select list");
+  query_err(&mut db, "SELECT a, a FROM t ORDER BY a", "Duplicate expressions found");
+  query_err(&mut db, "SELECT a FROM t ORDER BY a + 'x'", "Analysis error");
 }

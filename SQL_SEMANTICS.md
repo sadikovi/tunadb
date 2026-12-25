@@ -423,6 +423,46 @@ A `CASE WHEN` expression is nullable if:
 
 ---
 
+## 16. ORDER BY
+
+### 16.1 Syntax
+
+```sql
+SELECT ... [WHERE ...] ORDER BY key [, key ...] [LIMIT n]
+
+key := expression [ASC | DESC] [NULLS FIRST | NULLS LAST]
+```
+
+`ORDER BY` is applied after `WHERE` and the select list, and before `LIMIT`. `ASC` is the default direction. `NULLS`, `FIRST` and `LAST` are not reserved words.
+
+### 16.2 Ordering
+
+Rows are ordered by the first key; rows that are equal on it are ordered by the second key, and so on.
+
+- **Direction.** `ASC` orders from smallest to largest, `DESC` reverses that order.
+- **NULL.** NULLs are placed before or after all non-NULL values, as given by `NULLS FIRST` or `NULLS LAST`. Without it, NULLs are treated as larger than every other value: last for `ASC`, first for `DESC`. The placement is independent of the direction, so `DESC NULLS LAST` puts NULLs at the end.
+- **Equal values.** NULLs are equal to each other, as are NaNs.
+- **Types.** Every storable type can be ordered: numbers numerically, `BOOL` as `FALSE < TRUE` (Section 5.6), and `TEXT` by UTF-8 byte value (Section 5.5). Floating point follows Section 8.6: NaN is greater than all other values and equal to itself, and `0.0` equals `-0.0`.
+- **Mixed numeric types** in one key expression are promoted as in Section 3.1.
+
+The order of rows that are equal on every key is unspecified.
+
+### 16.3 Resolving keys
+
+A key is resolved in this order:
+
+1. **Position.** A bare integer literal `n` refers to the `n`-th column of the select list (starting at 1). It is an error if `n` is outside the list. Any other constant, including `-1` or `1 + 0`, is an ordinary expression and orders nothing.
+2. **Output column.** Identifiers are matched against the names of the select list, including aliases: `SELECT a AS x FROM t ORDER BY x`. A name that matches more than one output column is an ambiguity error.
+3. **Input column.** If the name is not in the select list, it is resolved against the columns of the `FROM` clause, so a query can be ordered by a column it does not select: `SELECT a FROM t ORDER BY b`. This only applies to a plain `SELECT`; select aliases cannot be used in that case.
+
+A key can be any expression over the columns that resolve in the steps above. An identifier that resolves in none of them is an unresolved expression error.
+
+### 16.4 Memory
+
+`ORDER BY` has to see all of its input before it can return a row, so the input is buffered. The buffered rows are accounted against the query memory pool. Spilling to disk is not implemented: a sort that exceeds the pool aborts with a "spill to disk is not implemented" error.
+
+---
+
 ## Appendix: PostgreSQL Compatibility Notes
 
 tunadb follows PostgreSQL semantics with the following intentional differences:

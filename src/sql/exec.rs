@@ -1,5 +1,6 @@
 use std::convert::TryFrom;
 use std::iter::FusedIterator;
+use std::mem::size_of;
 use std::rc::Rc;
 use crate::common::error::{Error, Res};
 use crate::sql::catalog::{
@@ -10,8 +11,9 @@ use crate::sql::catalog::{
   INFORMATION_SCHEMA_RELATIONS,
   INFORMATION_SCHEMA_SCHEMATA,
 };
-use crate::sql::mem::{MemSize, MemoryPool, Reservation};
-use crate::sql::plan::{Expression, LogicalPlan, PhysicalPlan};
+use crate::sql::key::{KeyValue, encode_key_part};
+use crate::sql::mem::{MemSize, MemoryPool, Reservation, spill_unimplemented};
+use crate::sql::plan::{Expression, LogicalPlan, PhysicalPlan, SortKey};
 use crate::sql::trees;
 use crate::sql::row::Row;
 use crate::sql::session::Session;
@@ -514,11 +516,16 @@ impl RowIter {
   // The rows are already allocated, so their size is charged to the pool after the fact; if
   // the pool cannot cover it, an error is returned. Memory is released as rows are consumed
   // and the remainder is released when the iterator is dropped.
-  fn from_vec(pool: &Rc<MemoryPool>, owner: &'static str, mut rows: Vec<Row>) -> Res<Self> {
+  fn from_vec(pool: &Rc<MemoryPool>, owner: &'static str, rows: Vec<Row>) -> Res<Self> {
     let mut reservation = pool.reservation(owner);
     reservation.grow(rows.mem_size())?;
+    Ok(Self::from_reserved(rows, reservation))
+  }
+
+  // Returns an iterator over rows whose memory is already held by `reservation`.
+  fn from_reserved(mut rows: Vec<Row>, reservation: Reservation) -> Self {
     rows.reverse();
-    Ok(Self::FromVecIter { rows, reservation })
+    Self::FromVecIter { rows, reservation }
   }
 
   // Returns an iterator that yields only rows for which `expr` evaluates to true.
@@ -656,6 +663,60 @@ impl Iterator for RowIter {
 }
 
 impl FusedIterator for RowIter {}
+
+// Converts an evaluated value to the key value used for ordering.
+fn key_value(value: &ExprEvalResult) -> KeyValue<'_> {
+  match value {
+    ExprEvalResult::Null => KeyValue::Null,
+    ExprEvalResult::Bool(v) => KeyValue::Bool(*v),
+    ExprEvalResult::Int(v) => KeyValue::Int(*v),
+    ExprEvalResult::BigInt(v) => KeyValue::BigInt(*v),
+    ExprEvalResult::Float(v) => KeyValue::Float(*v),
+    ExprEvalResult::Double(v) => KeyValue::Double(*v),
+    ExprEvalResult::Text(v) => KeyValue::Text(v),
+  }
+}
+
+// Drains `child`, orders its rows by `keys`, and returns an iterator over the sorted rows.
+// This is a blocking operator: all rows are buffered, charged to the memory pool as they arrive.
+// Rows with equal keys keep their input order.
+fn sort_rows(
+  pool: &Rc<MemoryPool>,
+  keys: &[SortKey],
+  child: RowIter,
+) -> Res<RowIter> {
+  let mut reservation = pool.reservation("Sort");
+  let mut entries: Vec<(Vec<u8>, Row)> = Vec::new();
+  // Bytes that are only needed while sorting: the encoded keys and their bookkeeping.
+  let mut key_bytes = 0usize;
+
+  for result in child {
+    let row = result?;
+
+    let mut key = Vec::new();
+    for sort_key in keys {
+      let value = expr_eval(&sort_key.expr, &row)?;
+      encode_key_part(&mut key, key_value(&value), sort_key.ascending, sort_key.nulls_first);
+    }
+
+    let key_cost = size_of::<Vec<u8>>() + key.capacity();
+    let cost = row.mem_size() + key_cost;
+    if !reservation.try_grow(cost) {
+      // TODO: sort what is buffered, write it out as a run, and merge the runs at the end.
+      spill_unimplemented("Sort", cost, pool);
+    }
+    key_bytes += key_cost;
+    entries.push((key, row));
+  }
+
+  // The sort is stable: rows with equal keys stay in their input order.
+  entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+  // The keys are no longer needed once the order is known.
+  let rows: Vec<Row> = entries.into_iter().map(|(_, row)| row).collect();
+  reservation.shrink(key_bytes);
+  Ok(RowIter::from_reserved(rows, reservation))
+}
 
 // Executes a system view scan and returns rows built from catalog metadata.
 fn scan_system_view(
@@ -873,6 +934,10 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       let child_iter = execute(session, txn, child)?;
       Ok(RowIter::project(expressions.clone(), child_iter))
     },
+    PhysicalPlan::Sort(ref keys, ref child) => {
+      let child_iter = execute(session, txn, child)?;
+      sort_rows(session.memory_pool(), keys, child_iter)
+    },
     PhysicalPlan::SeqScan(ref _schema_info, ref table_info) => {
       match table_info.relation_type() {
         RelationType::SYSTEM_VIEW => scan_system_view(session, txn, table_info.relation_name()),
@@ -891,7 +956,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
 #[cfg(test)]
 mod tests {
   use std::rc::Rc;
-  use super::{ExprEvalResult, RowIter, execute, expr_eval};
+  use super::{ExprEvalResult, RowIter, execute, expr_eval, sort_rows};
   use crate::common::error::Error;
   use crate::sql::mem::{MemSize, MemoryPool};
   use crate::sql::catalog::{
@@ -1577,6 +1642,176 @@ mod tests {
     // Dropping the iterator returns the remainder.
     drop(iter);
     assert_eq!(pool.used(), 0);
+  }
+
+  //======
+  // Sort
+  //======
+
+  // A row of (key, tag): the tag identifies the row so that stability can be checked.
+  fn tagged_row(key: Option<i32>, tag: i32) -> Row {
+    let mut row = Row::new(2);
+    match key {
+      Some(v) => row.set_i32(0, v),
+      None => row.set_null(0, true),
+    }
+    row.set_i32(1, tag);
+    row
+  }
+
+  fn key_ref() -> Expression {
+    input_ref(0, "k", Type::INT, true)
+  }
+
+  // Sorts the rows and returns (key, tag) pairs.
+  fn sorted(keys: Vec<crate::sql::plan::SortKey>, rows: Vec<Row>) -> Vec<(Option<i32>, i32)> {
+    let pool = MemoryPool::new(usize::MAX);
+    let iter = sort_rows(&pool, &keys, vec_iter(rows)).unwrap();
+    collect_rows(iter)
+      .iter()
+      .map(|r| (if r.is_null(0) { None } else { Some(r.get_i32(0)) }, r.get_i32(1)))
+      .collect()
+  }
+
+  fn input() -> Vec<Row> {
+    vec![
+      tagged_row(Some(3), 0),
+      tagged_row(None, 1),
+      tagged_row(Some(1), 2),
+      tagged_row(Some(3), 3),
+      tagged_row(Some(2), 4),
+      tagged_row(None, 5),
+      tagged_row(Some(1), 6),
+    ]
+  }
+
+  #[test]
+  fn test_sort_ascending_nulls_last_and_stable() {
+    assert_eq!(
+      sorted(vec![sort_key(key_ref(), true, false)], input()),
+      vec![
+        (Some(1), 2), (Some(1), 6), (Some(2), 4), (Some(3), 0), (Some(3), 3),
+        (None, 1), (None, 5),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_sort_descending_nulls_first_and_stable() {
+    assert_eq!(
+      sorted(vec![sort_key(key_ref(), false, true)], input()),
+      vec![
+        (None, 1), (None, 5), (Some(3), 0), (Some(3), 3), (Some(2), 4),
+        (Some(1), 2), (Some(1), 6),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_sort_null_placement_is_independent_of_direction() {
+    let first = sorted(vec![sort_key(key_ref(), true, true)], input());
+    assert_eq!(&first[..2], &[(None, 1), (None, 5)]);
+    assert_eq!(first[2], (Some(1), 2));
+    let last = sorted(vec![sort_key(key_ref(), false, false)], input());
+    assert_eq!(&last[5..], &[(None, 1), (None, 5)]);
+    assert_eq!(last[0], (Some(3), 0));
+  }
+
+  #[test]
+  fn test_sort_multiple_keys() {
+    let tag = input_ref(1, "t", Type::INT, false);
+    // Key ascending, then tag descending.
+    assert_eq!(
+      sorted(
+        vec![sort_key(key_ref(), true, false), sort_key(tag, false, false)],
+        input()
+      ),
+      vec![
+        (Some(1), 6), (Some(1), 2), (Some(2), 4), (Some(3), 3), (Some(3), 0),
+        (None, 5), (None, 1),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_sort_expression_key() {
+    // ORDER BY -k: same as k descending, with NULLs still last.
+    let neg = _minus(key_ref());
+    assert_eq!(
+      sorted(vec![sort_key(neg, true, false)], input()),
+      sorted(vec![sort_key(key_ref(), false, false)], input())
+    );
+  }
+
+  #[test]
+  fn test_sort_empty_and_single_row() {
+    assert_eq!(sorted(vec![sort_key(key_ref(), true, false)], vec![]), vec![]);
+    assert_eq!(
+      sorted(vec![sort_key(key_ref(), true, false)], vec![tagged_row(Some(5), 0)]),
+      vec![(Some(5), 0)]
+    );
+  }
+
+  #[test]
+  fn test_sort_error_in_key_expression() {
+    let pool = MemoryPool::new(usize::MAX);
+    let keys = vec![sort_key(divide(int(1), int(0)), true, false)];
+    let err = sort_rows(&pool, &keys, vec_iter(input())).err().unwrap();
+    assert_eq!(err, Error::SQLExecutionError("Division by zero".to_string()));
+    // A failed sort leaves nothing charged.
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_sort_propagates_child_error() {
+    let pool = MemoryPool::new(usize::MAX);
+    let keys = vec![sort_key(key_ref(), true, false)];
+    assert!(sort_rows(&pool, &keys, error_iter()).is_err());
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_sort_memory_is_charged_and_released() {
+    let pool = MemoryPool::new(usize::MAX);
+    let keys = vec![sort_key(key_ref(), true, false)];
+    let rows = input();
+    let rows_size = rows.mem_size();
+    let mut iter = sort_rows(&pool, &keys, vec_iter(rows)).unwrap();
+    // The sorted rows stay charged; the sort keys have already been released.
+    let held = pool.used();
+    assert!(held > 0);
+    assert!(held <= rows_size);
+    iter.next().unwrap().unwrap();
+    assert!(pool.used() < held);
+    drop(iter);
+    assert_eq!(pool.used(), 0);
+    assert!(pool.peak() > held, "the keys were charged while sorting");
+  }
+
+  #[test]
+  #[should_panic(expected = "Spill to disk is not implemented: Sort needed")]
+  fn test_sort_exceeding_the_pool_aborts() {
+    let rows = input();
+    // Enough for one row but not for all of them.
+    let pool = MemoryPool::new(rows[0].mem_size() * 2);
+    let keys = vec![sort_key(key_ref(), true, false)];
+    let _ = sort_rows(&pool, &keys, vec_iter(rows));
+  }
+
+  #[test]
+  fn test_exec_sort_plan() {
+    let mut dbc = init_db();
+    let rows = dbc.with_txn(false, |txn| {
+      let plan = PhysicalPlan::Sort(
+        Rc::new(vec![sort_key(input_ref(0, "x", Type::INT, false), false, true)]),
+        Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![
+          vec![int(2)], vec![int(3)], vec![int(1)],
+        ]))),
+      );
+      collect_rows(execute(&Session::builder().build(), &txn, &plan).unwrap())
+    });
+    let values: Vec<i32> = rows.iter().map(|r| r.get_i32(0)).collect();
+    assert_eq!(values, vec![3, 2, 1]);
   }
 
   #[test]

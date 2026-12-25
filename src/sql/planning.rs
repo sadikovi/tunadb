@@ -57,6 +57,9 @@ fn plan_node(logical: &LogicalPlan) -> Res<PhysicalPlan> {
     LogicalPlan::Project(ref expressions, ref child) => {
       Ok(PhysicalPlan::Project(expressions.clone(), Rc::new(plan_node(child)?)))
     },
+    LogicalPlan::Sort(ref keys, ref child) => {
+      Ok(PhysicalPlan::Sort(keys.clone(), Rc::new(plan_node(child)?)))
+    },
     LogicalPlan::Subquery(_, ref child) => {
       // Subquery is a logical-only construct used to introduce an alias scope during analysis.
       // It allows expressions in the parent plan to reference columns via the subquery alias

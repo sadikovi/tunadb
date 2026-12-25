@@ -709,6 +709,28 @@ impl SortKey {
   pub fn new(expr: Expression, ascending: bool, nulls_first: bool) -> Self {
     Self { expr: Rc::new(expr), ascending, nulls_first }
   }
+
+  // Writes the key as `<expression> ASC|DESC NULLS FIRST|LAST`.
+  fn display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.expr.display(f)?;
+    write!(
+      f,
+      " {} NULLS {}",
+      if self.ascending { "ASC" } else { "DESC" },
+      if self.nulls_first { "FIRST" } else { "LAST" }
+    )
+  }
+}
+
+// Writes the sort keys separated by commas.
+fn display_sort_keys(f: &mut fmt::Formatter<'_>, keys: &[SortKey]) -> fmt::Result {
+  for (i, key) in keys.iter().enumerate() {
+    if i > 0 {
+      write!(f, ", ")?;
+    }
+    key.display(f)?;
+  }
+  Ok(())
 }
 
 // Returns the output of a node that computes `expressions` into a new row, one column per
@@ -759,6 +781,7 @@ pub enum LogicalPlan {
   Limit(usize /* limit */, Rc<LogicalPlan> /* child */),
   LocalRelation(Rc<Vec<Vec<Expression>>> /* expressions */),
   Project(Rc<Vec<Expression>> /* expressions */, Rc<LogicalPlan> /* child */),
+  Sort(Rc<Vec<SortKey>> /* sort keys */, Rc<LogicalPlan> /* child */),
   Subquery(Rc<String> /* alias */, Rc<LogicalPlan> /* child */),
   TableScan(
     Rc<SchemaInfo> /* schema info */,
@@ -836,6 +859,8 @@ impl LogicalPlan {
         }
       },
       LogicalPlan::Project(ref expressions, _) => output_refs(expressions),
+      // Sorting only reorders rows, the row layout is the child's.
+      LogicalPlan::Sort(_, ref child) => child.output(),
       LogicalPlan::Subquery(ref alias, ref child) => {
         let ctx = Rc::new(ExpressionContext::new(vec![alias.to_string()]));
         let mut output = child.output()?;
@@ -964,6 +989,11 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
         }
         write!(f, ")")
       },
+      LogicalPlan::Sort(ref keys, _) => {
+        write!(f, "Sort(")?;
+        display_sort_keys(f, keys)?;
+        write!(f, ")")
+      },
       LogicalPlan::Subquery(ref alias, _) => write!(f, "Subquery({})", alias),
       LogicalPlan::TableScan(ref schema_info, ref table_info, ref alias) => {
         write!(
@@ -1016,6 +1046,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::Limit(_, ref child) => vec![child],
       LogicalPlan::LocalRelation(_) => Vec::new(),
       LogicalPlan::Project(_, ref child) => vec![child],
+      LogicalPlan::Sort(_, ref child) => vec![child],
       LogicalPlan::Subquery(_, ref child) => vec![child],
       LogicalPlan::TableScan(_, _, _) => Vec::new(),
       LogicalPlan::UnresolvedAggregate(_, _, ref child) => vec![child],
@@ -1086,6 +1117,10 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::Project(ref expressions, _) => {
         let child = get_unary!("Project", children);
         LogicalPlan::Project(expressions.clone(), Rc::new(child))
+      },
+      LogicalPlan::Sort(ref keys, _) => {
+        let child = get_unary!("Sort", children);
+        LogicalPlan::Sort(keys.clone(), Rc::new(child))
       },
       LogicalPlan::Subquery(ref alias, _) => {
         let child = get_unary!("Subquery", children);
@@ -1204,6 +1239,7 @@ pub enum PhysicalPlan {
   Limit(usize /* limit */, Rc<PhysicalPlan> /* child */),
   LocalRelation(Rc<Vec<Vec<Expression>>> /* expressions */),
   Project(Rc<Vec<Expression>> /* expressions */, Rc<PhysicalPlan> /* child */),
+  Sort(Rc<Vec<SortKey>> /* sort keys */, Rc<PhysicalPlan> /* child */),
   SeqScan(Rc<SchemaInfo> /* schema info */, Rc<RelationInfo> /* table info */),
 }
 
@@ -1242,6 +1278,7 @@ impl PhysicalPlan {
         }).collect::<Res<Vec<_>>>().map(Fields::new)
       },
       PhysicalPlan::SeqScan(_, ref table_info) => Ok(table_info.relation_fields().clone()),
+      PhysicalPlan::Sort(_, ref child) => child.schema(),
     }
   }
 }
@@ -1286,6 +1323,11 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
         }
         write!(f, ")")
       },
+      PhysicalPlan::Sort(ref keys, _) => {
+        write!(f, "Sort(")?;
+        display_sort_keys(f, keys)?;
+        write!(f, ")")
+      },
       PhysicalPlan::SeqScan(ref schema_info, ref table_info) => {
         write!(f, "SeqScan({}.{})", schema_info.schema_name(), table_info.relation_name())
       },
@@ -1312,6 +1354,7 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
       PhysicalPlan::LocalRelation(_) => Vec::new(),
       PhysicalPlan::Project(_, ref child) => vec![child],
       PhysicalPlan::SeqScan(_, _) => Vec::new(),
+      PhysicalPlan::Sort(_, ref child) => vec![child],
     }
   }
 
@@ -1369,6 +1412,10 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
       },
       PhysicalPlan::SeqScan(ref schema_info, ref table_info) => {
         PhysicalPlan::SeqScan(schema_info.clone(), table_info.clone())
+      },
+      PhysicalPlan::Sort(ref keys, _) => {
+        let child = get_unary!("Sort", children);
+        PhysicalPlan::Sort(keys.clone(), Rc::new(child))
       },
     }
   }

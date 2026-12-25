@@ -7,6 +7,7 @@ use crate::sql::plan::{
   Expression,
   ExpressionContext,
   LogicalPlan,
+  SortKey,
   can_cast,
   can_numeric_and_null_upcast,
   promote_arithmetic_type,
@@ -219,6 +220,9 @@ fn resolve_types_for_case_when(
 // Expression resolution
 //=======================
 
+// Error message prefix for identifiers that do not match any input column.
+const UNKNOWN_EXPRESSIONS_MESSAGE: &str = "Unknown expressions found";
+
 enum ExpressionRule<'a> {
   ResolveIdentifiers(&'a [(Rc<ExpressionContext>, Expression)]),
   ResolveTypes,
@@ -241,7 +245,7 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
               // We could not resolve the identifier.
               Err(
                 Error::SQLAnalysisExpressionError(
-                  format!("Unknown expressions found: {:?}", expr)
+                  format!("{}: {:?}", UNKNOWN_EXPRESSIONS_MESSAGE, expr)
                 )
               )
             } else if identifier_matches.len() == 1 {
@@ -444,6 +448,38 @@ fn resolve_expressions(
   }
 
   Ok(resolved_expressions)
+}
+
+// Resolves ORDER BY keys.
+// Identifiers are resolved against `input`. A bare integer literal `n` is a position in the
+// select list (SQL_SEMANTICS.md section 16.3) and is replaced by `targets[n - 1]`.
+fn resolve_sort_keys(
+  keys: &[SortKey],
+  input: &[(Rc<ExpressionContext>, Expression)],
+  targets: &[Expression],
+) -> Res<Vec<SortKey>> {
+  let mut resolved = Vec::with_capacity(keys.len());
+  for key in keys {
+    let expr = match key.expr.as_ref() {
+      Expression::LiteralInt(position) => {
+        if *position < 1 || *position as usize > targets.len() {
+          return Err(
+            Error::SQLAnalysisError(
+              format!("ORDER BY position {} is not in select list", position)
+            )
+          );
+        }
+        // An alias only names the column, the sort needs the value.
+        match &targets[*position as usize - 1] {
+          Expression::Alias(ref child, _) => child.as_ref().clone(),
+          other => other.clone(),
+        }
+      },
+      other => resolve_expression(other, input)?,
+    };
+    resolved.push(SortKey::new(expr, key.ascending, key.nulls_first));
+  }
+  Ok(resolved)
 }
 
 fn resolve_expression_type(expr: &Expression) -> Res<Expression> {
@@ -735,15 +771,39 @@ fn analysis_resolve_nodes(
         Err(err) => Err(err),
       }
     },
+    LogicalPlan::UnresolvedSort(ref keys, ref child) => {
+      // Keys are resolved against the child's output first, so they can use select aliases and
+      // positions: SELECT a AS x FROM t ORDER BY x.
+      let output = child.output()?;
+      let targets: Vec<Expression> = output.iter().map(|(_, expr)| expr.clone()).collect();
+      match resolve_sort_keys(keys, &output, &targets) {
+        Ok(resolved) => Ok(Some(LogicalPlan::Sort(Rc::new(resolved), child.clone()))),
+        Err(err) if matches!(
+          &err,
+          Error::SQLAnalysisExpressionError(msg) if msg.starts_with(UNKNOWN_EXPRESSIONS_MESSAGE)
+        ) => {
+          // The key may use a column that is not selected: SELECT a FROM t ORDER BY b. Sort the
+          // projection's input instead; the projection keeps the order of its input.
+          match child.as_ref() {
+            LogicalPlan::Project(ref exprs, ref input) => {
+              let resolved = resolve_sort_keys(keys, &input.output()?, exprs)?;
+              Ok(Some(LogicalPlan::Project(
+                exprs.clone(),
+                Rc::new(LogicalPlan::Sort(Rc::new(resolved), input.clone())),
+              )))
+            },
+            _ => Err(err),
+          }
+        },
+        Err(err) => Err(err),
+      }
+    },
     // These nodes are parsed but not analysed or executed yet.
     LogicalPlan::UnresolvedAggregate(_, _, _) => {
       Err(Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string()))
     },
     LogicalPlan::UnresolvedJoin(_, _, _, _) => {
       Err(Error::SQLAnalysisError("JOIN is not supported yet".to_string()))
-    },
-    LogicalPlan::UnresolvedSort(_, _) => {
-      Err(Error::SQLAnalysisError("ORDER BY is not supported yet".to_string()))
     },
     LogicalPlan::UnresolvedLimit(ref limit, ref child) => {
       Ok(Some(LogicalPlan::Limit(*limit, child.clone())))
@@ -881,6 +941,31 @@ fn analysis_resolve_types(plan: &LogicalPlan) -> Res<Option<LogicalPlan>> {
 
       if changed {
         Ok(Some(LogicalPlan::LocalRelation(Rc::new(resolved_exprs))))
+      } else {
+        Ok(None)
+      }
+    },
+    LogicalPlan::Sort(ref keys, ref child) => {
+      let mut resolved_keys = Vec::with_capacity(keys.len());
+      let mut changed = false;
+
+      for key in keys.as_ref() {
+        let resolved = resolve_expression_type(key.expr.as_ref())?;
+        if &resolved != key.expr.as_ref() {
+          changed = true;
+        }
+        if let Type::STRUCT(_) = resolved.data_type()? {
+          return Err(
+            Error::SQLAnalysisError(
+              format!("Cannot ORDER BY {}", trees::plan_output(&resolved))
+            )
+          );
+        }
+        resolved_keys.push(SortKey::new(resolved, key.ascending, key.nulls_first));
+      }
+
+      if changed {
+        Ok(Some(LogicalPlan::Sort(Rc::new(resolved_keys), child.clone())))
       } else {
         Ok(None)
       }
@@ -1850,12 +1935,185 @@ mod tests {
     }).unwrap_err()
   }
 
+  // Analyses `sql` against tables t(a INT, b INT, c TEXT) and u(a INT, c INT).
+  fn analyse_sql(sql: &str) -> Res<LogicalPlan> {
+    let mut dbc = init_db();
+    setup_table(&mut dbc, "t", &[("a", Type::INT), ("b", Type::INT), ("c", Type::TEXT)]);
+    setup_table(&mut dbc, "u", &[("a", Type::INT), ("c", Type::INT)]);
+    dbc.with_txn(false, |txn| {
+      let plan = crate::sql::parser::parse(sql).unwrap().pop().unwrap();
+      analyse(&Session::builder().build(), &txn, plan)
+    })
+  }
+
+  // Returns the keys of a Sort at the root and its child.
+  fn root_sort(plan: LogicalPlan) -> (Vec<SortKey>, Rc<LogicalPlan>) {
+    match plan {
+      LogicalPlan::Sort(keys, child) => (keys.as_ref().clone(), child),
+      other => panic!("expected Sort, got {:?}", other),
+    }
+  }
+
   #[test]
-  fn test_analyse_order_by_not_supported() {
-    assert_eq!(
-      analyse_sql_err("select a from t order by a"),
-      Error::SQLAnalysisError("ORDER BY is not supported yet".to_string())
+  fn test_analyse_order_by_output_column() {
+    // The key refers to the position of the column in the projection's output.
+    let (keys, child) = root_sort(analyse_sql("select b, a from t order by a").unwrap());
+    assert_eq!(keys, vec![sort_key(input_ref(1, "a", Type::INT, true), true, false)]);
+    assert!(matches!(child.as_ref(), LogicalPlan::Project(_, _)));
+  }
+
+  #[test]
+  fn test_analyse_order_by_direction_and_nulls() {
+    let (keys, _) = root_sort(
+      analyse_sql("select a, b from t order by a desc, b asc nulls first").unwrap()
     );
+    assert_eq!(
+      keys,
+      vec![
+        sort_key(input_ref(0, "a", Type::INT, true), false, true),
+        sort_key(input_ref(1, "b", Type::INT, true), true, true),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_analyse_order_by_alias() {
+    let (keys, _) = root_sort(analyse_sql("select c as name, a from t order by name").unwrap());
+    assert_eq!(keys, vec![sort_key(input_ref(0, "name", Type::TEXT, true), true, false)]);
+  }
+
+  #[test]
+  fn test_analyse_order_by_position() {
+    let (keys, _) = root_sort(analyse_sql("select a, b from t order by 2 desc, 1").unwrap());
+    assert_eq!(
+      keys,
+      vec![
+        sort_key(input_ref(1, "b", Type::INT, true), false, true),
+        sort_key(input_ref(0, "a", Type::INT, true), true, false),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_analyse_order_by_position_out_of_range() {
+    for sql in [
+      "select a from t order by 0",
+      "select a from t order by 2",
+      "select a, b from t order by 1, 3",
+    ] {
+      let err = analyse_sql(sql).unwrap_err();
+      assert!(
+        err.to_string().contains("ORDER BY position"),
+        "{}: unexpected error {}", sql, err
+      );
+    }
+  }
+
+  #[test]
+  fn test_analyse_order_by_other_constants_are_expressions() {
+    // Only a bare integer literal is a position.
+    let (keys, _) = root_sort(analyse_sql("select a from t order by -1, 'x'").unwrap());
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].expr.as_ref(), &_minus(int(1)));
+    assert_eq!(keys[1].expr.as_ref(), &string("x"));
+  }
+
+  #[test]
+  fn test_analyse_order_by_expression() {
+    // INT + DOUBLE is widened by type resolution like in any other expression.
+    let (keys, _) = root_sort(analyse_sql("select a from t order by a + 1.5").unwrap());
+    assert_eq!(
+      keys[0].expr.as_ref(),
+      &add(cast(input_ref(0, "a", Type::INT, true), Type::DOUBLE), double(1.5))
+    );
+  }
+
+  #[test]
+  fn test_analyse_order_by_column_not_selected() {
+    // The sort moves below the projection and reads the table's own columns.
+    match analyse_sql("select a from t order by b").unwrap() {
+      LogicalPlan::Project(exprs, child) => {
+        assert_eq!(exprs.len(), 1);
+        match child.as_ref() {
+          LogicalPlan::Sort(keys, grandchild) => {
+            assert_eq!(keys.len(), 1);
+            assert!(matches!(keys[0].expr.as_ref(), Expression::ColumnRef(_, _, _, 1)));
+            assert!(matches!(grandchild.as_ref(), LogicalPlan::TableScan(_, _, _)));
+          },
+          other => panic!("expected Sort, got {:?}", other),
+        }
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_order_by_mixed_selected_and_not_selected() {
+    // A position in the same list refers to the select list, even when the sort moves below.
+    match analyse_sql("select a + 1 as x from t order by 1, b").unwrap() {
+      LogicalPlan::Project(_, child) => {
+        match child.as_ref() {
+          LogicalPlan::Sort(keys, _) => {
+            assert_eq!(keys.len(), 2);
+            // The alias is dropped, the expression is evaluated against the table's rows.
+            assert!(matches!(keys[0].expr.as_ref(), Expression::Add(_, _)));
+            assert!(matches!(keys[1].expr.as_ref(), Expression::ColumnRef(_, _, _, 1)));
+          },
+          other => panic!("expected Sort, got {:?}", other),
+        }
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_order_by_output_name_wins_over_input() {
+    // `a` is both an output alias and an input column: the output column is used.
+    let (keys, _) = root_sort(analyse_sql("select b as a from t order by a").unwrap());
+    assert_eq!(keys, vec![sort_key(input_ref(0, "a", Type::INT, true), true, false)]);
+  }
+
+  #[test]
+  fn test_analyse_order_by_unknown_column() {
+    let err = analyse_sql("select a from t order by zzz").unwrap_err();
+    assert!(err.to_string().contains("Unknown expressions found"), "{}", err);
+    // The fallback does not apply when the child is not a projection.
+    let err = analyse_sql("select * from (select a from t) s order by b").unwrap_err();
+    assert!(err.to_string().contains("Unknown expressions found"), "{}", err);
+  }
+
+  #[test]
+  fn test_analyse_order_by_ambiguous_output_column() {
+    let err = analyse_sql("select a, a from t order by a").unwrap_err();
+    assert!(err.to_string().contains("Duplicate expressions found"), "{}", err);
+  }
+
+  #[test]
+  fn test_analyse_order_by_subquery_and_limit() {
+    match analyse_sql("select * from (select b, a from t order by a) s order by b limit 3")
+      .unwrap()
+    {
+      LogicalPlan::Limit(3, child) => {
+        match child.as_ref() {
+          LogicalPlan::Sort(keys, grandchild) => {
+            assert_eq!(
+              keys.as_ref(),
+              &vec![sort_key(input_ref(0, "b", Type::INT, true), true, false)]
+            );
+            assert!(matches!(grandchild.as_ref(), LogicalPlan::Project(_, _)));
+          },
+          other => panic!("expected Sort, got {:?}", other),
+        }
+      },
+      other => panic!("expected Limit, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_order_by_without_from() {
+    let (keys, child) = root_sort(analyse_sql("select 2 as x order by 1").unwrap());
+    assert_eq!(keys.len(), 1);
+    assert!(matches!(child.as_ref(), LogicalPlan::LocalRelation(_)));
   }
 
   #[test]

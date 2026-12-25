@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod catalog;
 pub mod exec;
+pub mod key;
 pub mod mem;
 pub mod parser;
 pub mod plan;
