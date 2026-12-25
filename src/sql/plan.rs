@@ -755,6 +755,30 @@ fn output_refs(
   Ok(output)
 }
 
+// Returns the output of a local relation. Names and types come from the first row, analysis makes
+// the types of all rows agree. A column is nullable if the value in any row is nullable.
+fn local_relation_output_refs(
+  rows: &[Vec<Expression>],
+) -> Res<Vec<(Rc<ExpressionContext>, Expression)>> {
+  let mut output = match rows.first() {
+    Some(first) => output_refs(first)?,
+    None => return Ok(Vec::new()),
+  };
+
+  for (i, (_, expr)) in output.iter_mut().enumerate() {
+    if let Expression::InputRef(position, name, tpe, false) = expr {
+      for row in rows {
+        if row[i].nullable()? {
+          *expr = Expression::InputRef(*position, name.clone(), tpe.clone(), true);
+          break;
+        }
+      }
+    }
+  }
+
+  Ok(output)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum LogicalPlan {
   CreateSchema(Rc<String> /* schema name */),
@@ -852,12 +876,7 @@ impl LogicalPlan {
       LogicalPlan::Filter(_, ref child) => child.output(),
       LogicalPlan::InsertInto(_, _, _, _) => Ok(Vec::new()),
       LogicalPlan::Limit(_, ref child) => child.output(),
-      LogicalPlan::LocalRelation(ref expressions) => {
-        match expressions.first() {
-          Some(row) => output_refs(row),
-          None => Ok(Vec::new()),
-        }
-      },
+      LogicalPlan::LocalRelation(ref expressions) => local_relation_output_refs(expressions),
       LogicalPlan::Project(ref expressions, _) => output_refs(expressions),
       // Sorting only reorders rows, the row layout is the child's.
       LogicalPlan::Sort(_, ref child) => child.output(),
@@ -1266,10 +1285,14 @@ impl PhysicalPlan {
         if expressions.is_empty() {
           return Ok(Fields::new(Vec::new()));
         }
-        // All rows are guaranteed to be homogeneous by analysis (same count and types),
-        // so the schema can be derived from the first row's expressions.
-        expressions[0].iter().map(|expr| {
-          Ok(Field::new(expr.name().to_string(), expr.data_type()?, expr.nullable()?))
+        // Analysis makes all rows homogeneous (same count and types), so names and types come
+        // from the first row. A column is nullable if the value in any row is nullable.
+        expressions[0].iter().enumerate().map(|(i, expr)| {
+          let mut nullable = false;
+          for row in expressions.iter() {
+            nullable = nullable || row[i].nullable()?;
+          }
+          Ok(Field::new(expr.name().to_string(), expr.data_type()?, nullable))
         }).collect::<Res<Vec<_>>>().map(Fields::new)
       },
       PhysicalPlan::Project(ref exprs, _) => {
@@ -2433,6 +2456,24 @@ pub mod tests {
       vec![
         input_ref(0, "a", Type::INT, false),
         input_ref(1, DEFAULT_EXPRESSION_NAME, Type::TEXT, false),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_plan_local_relation_output_nullable_if_any_row_is_nullable() {
+    let plan = LogicalPlan::LocalRelation(Rc::new(vec![
+      vec![int(1), Expression::Null, int(3)],
+      vec![Expression::Null, Expression::Null, int(4)],
+      vec![int(5), Expression::Null, int(6)],
+    ]));
+    let output: Vec<Expression> = plan.output().unwrap().into_iter().map(|(_, e)| e).collect();
+    assert_eq!(
+      output,
+      vec![
+        input_ref(0, DEFAULT_EXPRESSION_NAME, Type::INT, true),
+        input_ref(1, DEFAULT_EXPRESSION_NAME, Type::NULL, true),
+        input_ref(2, DEFAULT_EXPRESSION_NAME, Type::INT, false),
       ]
     );
   }

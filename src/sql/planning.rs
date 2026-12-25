@@ -137,6 +137,14 @@ mod tests {
   }
 
   #[test]
+  fn test_plan_local_relation_schema_nullable_if_any_row_is_nullable() {
+    let exprs = Rc::new(vec![vec![int(1), int(2)], vec![null(), int(3)]]);
+    let (schema, _) = plan(&LogicalPlan::LocalRelation(exprs)).unwrap();
+    let nullable: Vec<bool> = schema.get().iter().map(|f| f.nullable()).collect();
+    assert_eq!(nullable, vec![true, false]);
+  }
+
+  #[test]
   fn test_plan_filter() {
     let exprs = Rc::new(vec![vec![int(1)]]);
     let child = Rc::new(LogicalPlan::LocalRelation(exprs.clone()));

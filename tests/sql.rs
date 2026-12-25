@@ -1352,3 +1352,133 @@ fn test_order_by_errors() {
   query_err(&mut db, "SELECT a, a FROM t ORDER BY a", "Duplicate expressions found");
   query_err(&mut db, "SELECT a FROM t ORDER BY a + 'x'", "Analysis error");
 }
+
+//=======================================================
+// INSERT ... VALUES with different types across rows
+//=======================================================
+
+// The type of each VALUES column is the widest type across all rows, not the type of the first
+// row (SQL_SEMANTICS.md sections 3.1 and 11).
+
+#[test]
+fn test_insert_values_later_row_is_wider_than_first() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (x BIGINT)");
+  query(&mut db, "INSERT INTO t VALUES (5), (9000000000)");
+  let rows = query(&mut db, "SELECT x FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(5)], &[Val::BigInt(9000000000)]]);
+}
+
+#[test]
+fn test_insert_values_later_row_too_wide_for_column() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (y INT)");
+  // The value is BIGINT, which does not implicitly narrow to INT (section 11.1), so the whole
+  // insert is rejected.
+  query_err(
+    &mut db,
+    "INSERT INTO t VALUES (1), (9000000000)",
+    "Expected INT type for expression ?col?:#0:BIGINT but received BIGINT in INSERT"
+  );
+  assert_rows(&query(&mut db, "SELECT y FROM t"), &[]);
+}
+
+#[test]
+fn test_insert_values_int_then_double() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (z DOUBLE)");
+  query(&mut db, "INSERT INTO t VALUES (1), (2.5)");
+  let rows = query(&mut db, "SELECT z FROM t");
+  assert_rows(&rows, &[&[Val::Double(1.0)], &[Val::Double(2.5)]]);
+}
+
+#[test]
+fn test_insert_values_null_in_first_row() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a BIGINT)");
+  query(&mut db, "INSERT INTO t VALUES (NULL), (9000000000), (NULL), (7)");
+  let rows = query(&mut db, "SELECT a FROM t");
+  assert_rows(
+    &rows,
+    &[&[Val::Null], &[Val::BigInt(9000000000)], &[Val::Null], &[Val::BigInt(7)]]
+  );
+}
+
+#[test]
+fn test_insert_values_null_in_later_row() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT, b TEXT)");
+  query(&mut db, "INSERT INTO t VALUES (1, 'x'), (NULL, 'y'), (3, NULL)");
+  let rows = query(&mut db, "SELECT a, b FROM t");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::Int(1), Val::Text("x")],
+      &[Val::Null, Val::Text("y")],
+      &[Val::Int(3), Val::Null],
+    ]
+  );
+}
+
+#[test]
+fn test_insert_values_only_nulls_in_a_column() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT, b TEXT)");
+  query(&mut db, "INSERT INTO t VALUES (1, NULL), (2, NULL)");
+  let rows = query(&mut db, "SELECT a, b FROM t");
+  assert_rows(&rows, &[&[Val::Int(1), Val::Null], &[Val::Int(2), Val::Null]]);
+}
+
+#[test]
+fn test_insert_values_null_into_not_null_column() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT NOT NULL)");
+  // The NULL is in a later row: it is still caught, and nothing is inserted.
+  query_err(&mut db, "INSERT INTO t VALUES (1), (NULL)", "violates NOT NULL constraint");
+  assert_rows(&query(&mut db, "SELECT a FROM t"), &[]);
+}
+
+#[test]
+fn test_insert_values_widens_each_column_independently() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a BIGINT, b DOUBLE, c TEXT)");
+  query(&mut db, "INSERT INTO t VALUES (1, 2.5, 'x'), (4000000000, 3, NULL), (NULL, NULL, 'z')");
+  let rows = query(&mut db, "SELECT a, b, c FROM t");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::BigInt(1), Val::Double(2.5), Val::Text("x")],
+      &[Val::BigInt(4000000000), Val::Double(3.0), Val::Null],
+      &[Val::Null, Val::Null, Val::Text("z")],
+    ]
+  );
+}
+
+#[test]
+fn test_insert_values_incompatible_types_across_rows() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  query_err(
+    &mut db,
+    "INSERT INTO t VALUES (1), ('x')",
+    "Incompatible types INT and TEXT in column 1 of the values list"
+  );
+  query_err(
+    &mut db,
+    "INSERT INTO t VALUES (true), (false), (1)",
+    "Incompatible types BOOL and INT in column 1 of the values list"
+  );
+  assert_rows(&query(&mut db, "SELECT a FROM t"), &[]);
+}
+
+#[test]
+fn test_insert_values_multiple_columns_reordered() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a BIGINT, b INT)");
+  query(&mut db, "INSERT INTO t (b, a) VALUES (1, 10), (2, 5000000000)");
+  let rows = query(&mut db, "SELECT a, b FROM t");
+  assert_rows(
+    &rows,
+    &[&[Val::BigInt(10), Val::Int(1)], &[Val::BigInt(5000000000), Val::Int(2)]]
+  );
+}

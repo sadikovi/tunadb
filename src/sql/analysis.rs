@@ -142,6 +142,19 @@ where
   Ok(Some(make(new_left, new_right)))
 }
 
+// Returns the widest type of two values that must share one type, e.g. the branches of a CASE
+// WHEN or the same column in different rows of VALUES. Equal types stay as they are, NULL fits
+// any type, and numeric types widen (SQL_SEMANTICS.md section 3.1). Anything else is an error.
+fn widest_type(left: &Type, right: &Type) -> Res<Type> {
+  if left == right || *right == Type::NULL {
+    Ok(left.clone())
+  } else if *left == Type::NULL {
+    Ok(right.clone())
+  } else {
+    promote_arithmetic_type(left, right)
+  }
+}
+
 // Resolves types for a CASE WHEN expression. Mirrors the pattern used in
 // resolve_types_for_binary_arithmetic: collect all branch types in one pass (validating WHEN
 // conditions along the way), then insert implicit CASTs where a branch is narrower than the
@@ -161,32 +174,20 @@ fn resolve_types_for_case_when(
       ));
     }
     let then_type = then.data_type()?;
-    result_type = if result_type == Type::NULL {
-      then_type.clone()
-    } else if then_type == Type::NULL || then_type == result_type {
-      result_type
-    } else {
-      promote_arithmetic_type(&result_type, &then_type).map_err(|_| {
-        Error::SQLAnalysisExpressionError(
-          format!("Incompatible CASE WHEN branch result types {} and {}", result_type, then_type)
-        )
-      })?
-    };
+    result_type = widest_type(&result_type, &then_type).map_err(|_| {
+      Error::SQLAnalysisExpressionError(
+        format!("Incompatible CASE WHEN branch result types {} and {}", result_type, then_type)
+      )
+    })?;
     then_types.push(then_type);
   }
   let else_type = else_expr.as_ref().map(|e| e.data_type()).transpose()?;
   if let Some(ref et) = else_type {
-    result_type = if result_type == Type::NULL {
-      et.clone()
-    } else if *et == Type::NULL || *et == result_type {
-      result_type
-    } else {
-      promote_arithmetic_type(&result_type, et).map_err(|_| {
-        Error::SQLAnalysisExpressionError(
-          format!("Incompatible CASE WHEN branch result types {} and {}", result_type, et)
-        )
-      })?
-    };
+    result_type = widest_type(&result_type, et).map_err(|_| {
+      Error::SQLAnalysisExpressionError(
+        format!("Incompatible CASE WHEN branch result types {} and {}", result_type, et)
+      )
+    })?;
   }
 
   // Insert casts where a branch type is narrower than result_type.
@@ -852,6 +853,50 @@ fn analysis_resolve_nodes(
   }
 }
 
+// Gives every column of a local relation (e.g. a VALUES list) a single type: the widest type of
+// the column across all rows. Cells with a narrower type are cast to it, so every row matches the
+// relation's schema, which is derived from the first row. Returns true if any cell was changed.
+fn unify_local_relation_types(rows: &mut Vec<Vec<Expression>>) -> Res<bool> {
+  let num_columns = match rows.first() {
+    Some(row) => row.len(),
+    None => return Ok(false),
+  };
+
+  if rows.iter().any(|row| row.len() != num_columns) {
+    return Err(Error::SQLAnalysisError("All rows must have the same number of values".to_string()));
+  }
+
+  let mut changed = false;
+  for column in 0..num_columns {
+    let mut column_type = Type::NULL;
+    for row in rows.iter() {
+      let cell_type = row[column].data_type()?;
+      column_type = widest_type(&column_type, &cell_type).map_err(|_| {
+        Error::SQLAnalysisError(
+          format!(
+            "Incompatible types {} and {} in column {} of the values list",
+            column_type, cell_type, column + 1
+          )
+        )
+      })?;
+    }
+
+    // A column of only NULLs stays NULL, there is nothing to cast to.
+    if column_type == Type::NULL {
+      continue;
+    }
+
+    for row in rows.iter_mut() {
+      if row[column].data_type()? != column_type {
+        row[column] = Expression::Cast(Rc::new(row[column].clone()), Rc::new(column_type.clone()));
+        changed = true;
+      }
+    }
+  }
+
+  Ok(changed)
+}
+
 fn analysis_resolve_types(plan: &LogicalPlan) -> Res<Option<LogicalPlan>> {
   match plan {
     LogicalPlan::Filter(ref expression, ref child) => {
@@ -894,8 +939,8 @@ fn analysis_resolve_types(plan: &LogicalPlan) -> Res<Option<LogicalPlan>> {
               format!(
                 "Expected {} type for expression {} but received {} in INSERT",
                 in_field_tpe,
-                out_expr_tpe,
-                trees::plan_output(&out_expr)
+                trees::plan_output(&out_expr),
+                out_expr_tpe
               )
             )
           );
@@ -938,6 +983,8 @@ fn analysis_resolve_types(plan: &LogicalPlan) -> Res<Option<LogicalPlan>> {
         }
         resolved_exprs.push(row_buf);
       }
+
+      changed |= unify_local_relation_types(&mut resolved_exprs)?;
 
       if changed {
         Ok(Some(LogicalPlan::LocalRelation(Rc::new(resolved_exprs))))
@@ -1500,7 +1547,13 @@ mod tests {
       let plan = insert_into_values(None, "t", vec![], vec![vec![string("hello")]]);
       analyse(&Session::builder().build(), &txn, plan)
     });
-    assert!(result.is_err());
+    // The message names the column type, the offending expression, and the expression's type.
+    assert_eq!(
+      result.unwrap_err(),
+      Error::SQLAnalysisError(
+        "Expected INT type for expression ?col?:#0:TEXT but received TEXT in INSERT".to_string()
+      )
+    );
   }
 
   #[test]
@@ -2138,5 +2191,126 @@ mod tests {
       analyse_sql_err("select * from t, u"),
       Error::SQLAnalysisError("JOIN is not supported yet".to_string())
     );
+  }
+
+  //=============================
+  // unify_local_relation_types
+  //=============================
+
+  fn unify(mut rows: Vec<Vec<Expression>>) -> Res<(bool, Vec<Vec<Expression>>)> {
+    let changed = unify_local_relation_types(&mut rows)?;
+    Ok((changed, rows))
+  }
+
+  #[test]
+  fn test_unify_local_relation_same_types_no_change() {
+    let rows = vec![vec![int(1), string("a")], vec![int(2), string("b")]];
+    assert_eq!(unify(rows.clone()), Ok((false, rows)));
+  }
+
+  #[test]
+  fn test_unify_local_relation_empty_and_single_row() {
+    assert_eq!(unify(vec![]), Ok((false, vec![])));
+    assert_eq!(unify(vec![vec![int(1)]]), Ok((false, vec![vec![int(1)]])));
+    assert_eq!(unify(vec![vec![]]), Ok((false, vec![vec![]])));
+  }
+
+  #[test]
+  fn test_unify_local_relation_widens_narrower_rows() {
+    let rows = vec![vec![int(1), int(1)], vec![bigint(2), double(2.5)], vec![int(3), int(3)]];
+    assert_eq!(
+      unify(rows),
+      Ok((
+        true,
+        vec![
+          vec![cast(int(1), Type::BIGINT), cast(int(1), Type::DOUBLE)],
+          vec![bigint(2), double(2.5)],
+          vec![cast(int(3), Type::BIGINT), cast(int(3), Type::DOUBLE)],
+        ]
+      ))
+    );
+  }
+
+  #[test]
+  fn test_unify_local_relation_null_in_first_row() {
+    let rows = vec![vec![null()], vec![int(1)], vec![null()]];
+    assert_eq!(
+      unify(rows),
+      Ok((
+        true,
+        vec![vec![cast(null(), Type::INT)], vec![int(1)], vec![cast(null(), Type::INT)]]
+      ))
+    );
+  }
+
+  #[test]
+  fn test_unify_local_relation_null_in_later_row() {
+    let rows = vec![vec![string("a")], vec![null()]];
+    assert_eq!(
+      unify(rows),
+      Ok((true, vec![vec![string("a")], vec![cast(null(), Type::TEXT)]]))
+    );
+  }
+
+  #[test]
+  fn test_unify_local_relation_only_nulls_stays_null() {
+    let rows = vec![vec![null(), int(1)], vec![null(), int(2)]];
+    assert_eq!(unify(rows.clone()), Ok((false, rows)));
+  }
+
+  #[test]
+  fn test_unify_local_relation_incompatible_types() {
+    for (rows, expected) in [
+      (vec![vec![int(1)], vec![string("a")]], "INT and TEXT in column 1"),
+      (
+        vec![vec![string("a"), int(1)], vec![string("b"), boolean(true)]],
+        "INT and BOOL in column 2"
+      ),
+      (vec![vec![boolean(true)], vec![bigint(1)]], "BOOL and BIGINT in column 1"),
+    ] {
+      let err = unify(rows).unwrap_err();
+      assert!(err.to_string().contains(expected), "{} not in {}", expected, err);
+    }
+  }
+
+  #[test]
+  fn test_unify_local_relation_ragged_rows() {
+    let err = unify(vec![vec![int(1)], vec![int(2), int(3)]]).unwrap_err();
+    assert!(err.to_string().contains("same number of values"), "{}", err);
+  }
+
+  #[test]
+  fn test_widest_type() {
+    assert_eq!(widest_type(&Type::INT, &Type::INT), Ok(Type::INT));
+    assert_eq!(widest_type(&Type::INT, &Type::BIGINT), Ok(Type::BIGINT));
+    assert_eq!(widest_type(&Type::DOUBLE, &Type::FLOAT), Ok(Type::DOUBLE));
+    assert_eq!(widest_type(&Type::NULL, &Type::TEXT), Ok(Type::TEXT));
+    assert_eq!(widest_type(&Type::BOOL, &Type::NULL), Ok(Type::BOOL));
+    assert_eq!(widest_type(&Type::NULL, &Type::NULL), Ok(Type::NULL));
+    assert_eq!(widest_type(&Type::TEXT, &Type::TEXT), Ok(Type::TEXT));
+    assert!(widest_type(&Type::TEXT, &Type::INT).is_err());
+    assert!(widest_type(&Type::BOOL, &Type::INT).is_err());
+  }
+
+  #[test]
+  fn test_analyse_values_unified_before_insert() {
+    // The query below the INSERT has one type per column: the first row is widened too.
+    let mut dbc = init_db();
+    setup_table(&mut dbc, "t", &[("a", Type::BIGINT)]);
+    let result = dbc.with_txn(false, |txn| {
+      let plan = insert_into_values(None, "t", vec![], vec![vec![int(1)], vec![bigint(2)]]);
+      analyse(&Session::builder().build(), &txn, plan)
+    });
+    match result.unwrap() {
+      LogicalPlan::InsertInto(_, _, _, query) => {
+        match query.as_ref() {
+          LogicalPlan::LocalRelation(rows) => {
+            assert_eq!(rows.as_ref(), &vec![vec![cast(int(1), Type::BIGINT)], vec![bigint(2)]]);
+          },
+          other => panic!("expected LocalRelation, got {:?}", other),
+        }
+      },
+      other => panic!("expected InsertInto, got {:?}", other),
+    }
   }
 }
