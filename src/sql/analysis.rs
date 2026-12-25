@@ -305,6 +305,7 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
             }
           },
           Expression::ColumnRef(_, _, _, _) => Ok(None),
+          Expression::InputRef(_, _, _, _) => Ok(None),
           Expression::Divide(ref left, ref right) => {
             resolve_types_for_binary_arithmetic(left, right, Expression::Divide)
           }
@@ -1391,7 +1392,12 @@ mod tests {
       LogicalPlan::InsertInto(_, _, _, query) => {
         match query.as_ref() {
           LogicalPlan::Project(exprs, _) => {
-            assert_eq!(&exprs[0], &cast(int(1), Type::BIGINT));
+            // The cast reads the query's output column by position; it must not embed the
+            // literal, otherwise every row would get the value of the first one.
+            assert_eq!(
+              &exprs[0],
+              &cast(input_ref(0, "?col?", Type::INT, false), Type::BIGINT)
+            );
           },
           other => panic!("expected Project wrapping the query, got {:?}", other),
         }
@@ -1472,6 +1478,47 @@ mod tests {
     match result.unwrap() {
       LogicalPlan::Subquery(alias, _) => assert_eq!(alias.as_str(), DEFAULT_SUBQUERY_NAME),
       other => panic!("expected Subquery, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_stacked_projection_refers_to_positions() {
+    // SELECT a FROM (SELECT b, a FROM t) s: the outer projection must read position 1 of the
+    // inner projection's row, not the base table index of `a`.
+    let mut dbc = init_db();
+    setup_table(&mut dbc, "t", &[("a", Type::INT), ("b", Type::TEXT)]);
+    let result = dbc.with_txn(false, |txn| {
+      let inner = project(vec![identifier("b"), identifier("a")], from(None, "t", None));
+      let plan = project(vec![identifier("a")], subquery(inner, Some("s")));
+      analyse(&Session::builder().build(), &txn, plan)
+    });
+    match result.unwrap() {
+      LogicalPlan::Project(exprs, child) => {
+        assert_eq!(exprs.as_ref(), &vec![input_ref(1, "a", Type::INT, true)]);
+        assert!(matches!(child.as_ref(), LogicalPlan::Subquery(_, _)));
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_stacked_projection_alias_is_not_inlined() {
+    // The outer query refers to the alias by position instead of repeating the expression.
+    let mut dbc = init_db();
+    setup_table(&mut dbc, "t", &[("a", Type::INT)]);
+    let result = dbc.with_txn(false, |txn| {
+      let inner = project(
+        vec![alias(add(identifier("a"), int(1)), "x")],
+        from(None, "t", None)
+      );
+      let plan = project(vec![identifier("x")], subquery(inner, Some("s")));
+      analyse(&Session::builder().build(), &txn, plan)
+    });
+    match result.unwrap() {
+      LogicalPlan::Project(exprs, _) => {
+        assert_eq!(exprs.as_ref(), &vec![input_ref(0, "x", Type::INT, true)]);
+      },
+      other => panic!("expected Project, got {:?}", other),
     }
   }
 

@@ -215,6 +215,16 @@ pub enum Expression {
   GreaterThan(Rc<Expression>, Rc<Expression>),
   GreaterThanEquals(Rc<Expression>, Rc<Expression>),
   Identifier(Rc<Vec<String>> /* identifier parts/origin */, Rc<String> /* name */),
+  // Reads the value at a position of the row produced by the child plan.
+  // Unlike ColumnRef, whose index refers to a column of a base table, an InputRef is relative to
+  // the child's output row, so it stays correct above projections, subqueries, and other nodes
+  // that change the row layout.
+  InputRef(
+    usize /* position in the child's output row */,
+    Rc<String> /* name */,
+    Rc<Type> /* data type */,
+    bool /* nullable */,
+  ),
   IsNull(Rc<Expression>),
   IsNotNull(Rc<Expression>),
   LessThan(Rc<Expression>, Rc<Expression>),
@@ -252,6 +262,7 @@ impl Expression {
       Expression::GreaterThan(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::GreaterThanEquals(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::Identifier(_, ref name) => name,
+      Expression::InputRef(_, ref name, _, _) => name,
       Expression::IsNull(_) => DEFAULT_EXPRESSION_NAME,
       Expression::IsNotNull(_) => DEFAULT_EXPRESSION_NAME,
       Expression::LessThan(_, _) => DEFAULT_EXPRESSION_NAME,
@@ -313,6 +324,7 @@ impl Expression {
       Expression::Equals(_, _) => Ok(Type::BOOL),
       Expression::GreaterThan(_, _) => Ok(Type::BOOL),
       Expression::GreaterThanEquals(_, _) => Ok(Type::BOOL),
+      Expression::InputRef(_, _, ref tpe, _) => Ok(tpe.as_ref().clone()),
       Expression::Identifier(ref parts, ref name) => {
         Err(
           Error::SQLAnalysisExpressionError(
@@ -387,6 +399,7 @@ impl Expression {
       Expression::GreaterThanEquals(ref left, ref right) => {
         Ok(left.nullable()? || right.nullable()?)
       },
+      Expression::InputRef(_, _, _, nullable) => Ok(*nullable),
       Expression::Identifier(ref parts, ref name) => {
         Err(
           Error::SQLAnalysisExpressionError(
@@ -468,6 +481,9 @@ impl TreeNode<Expression> for Expression {
       Expression::Equals(ref left, ref right) => display_binary!(f, left, "=", right),
       Expression::GreaterThan(ref left, ref right) => display_binary!(f, left, ">", right),
       Expression::GreaterThanEquals(ref left, ref right) => display_binary!(f, left, ">=", right),
+      Expression::InputRef(ref index, ref name, ref tpe, _) => {
+        write!(f, "{}:#{}:{}", name, index, tpe)
+      },
       Expression::Identifier(ref parts, ref name) => {
         write!(f, "${}{}{}", parts.join("."), if parts.len() == 0 { "" } else { "." }, name)
       },
@@ -523,6 +539,7 @@ impl TreeNode<Expression> for Expression {
       Expression::GreaterThan(ref left, ref right) => vec![left, right],
       Expression::GreaterThanEquals(ref left, ref right) => vec![left, right],
       Expression::Identifier(_, _) => Vec::new(),
+      Expression::InputRef(_, _, _, _) => Vec::new(),
       Expression::IsNull(ref expr) => vec![expr],
       Expression::IsNotNull(ref expr) => vec![expr],
       Expression::LessThan(ref left, ref right) => vec![left, right],
@@ -597,6 +614,9 @@ impl TreeNode<Expression> for Expression {
         Expression::GreaterThanEquals(Rc::new(left), Rc::new(right))
       },
       Expression::Identifier(parts, name) => Expression::Identifier(parts.clone(), name.clone()),
+      Expression::InputRef(index, name, tpe, nullable) => {
+        Expression::InputRef(*index, name.clone(), tpe.clone(), *nullable)
+      },
       Expression::IsNull(_) => {
         let child = get_unary!("IsNull", children);
         Expression::IsNull(Rc::new(child))
@@ -689,6 +709,28 @@ impl SortKey {
   pub fn new(expr: Expression, ascending: bool, nulls_first: bool) -> Self {
     Self { expr: Rc::new(expr), ascending, nulls_first }
   }
+}
+
+// Returns the output of a node that computes `expressions` into a new row, one column per
+// expression. Parents must refer to these columns by position in that row (InputRef), not by
+// the defining expression: the expression is only valid against the node's own input.
+fn output_refs(
+  expressions: &[Expression],
+) -> Res<Vec<(Rc<ExpressionContext>, Expression)>> {
+  let ctx = Rc::new(ExpressionContext::new(Vec::new()));
+  let mut output = Vec::with_capacity(expressions.len());
+  for (i, expr) in expressions.iter().enumerate() {
+    output.push((
+      ctx.clone(),
+      Expression::InputRef(
+        i,
+        Rc::new(expr.name().to_string()),
+        Rc::new(expr.data_type()?),
+        expr.nullable()?,
+      )
+    ));
+  }
+  Ok(output)
 }
 
 #[derive(Debug, PartialEq)]
@@ -788,25 +830,12 @@ impl LogicalPlan {
       LogicalPlan::InsertInto(_, _, _, _) => Ok(Vec::new()),
       LogicalPlan::Limit(_, ref child) => child.output(),
       LogicalPlan::LocalRelation(ref expressions) => {
-        if expressions.len() > 0 {
-          let ctx = Rc::new(ExpressionContext::new(Vec::new()));
-          let mut output = Vec::new();
-          for expr in &expressions[0] {
-            output.push((ctx.clone(), expr.clone()));
-          }
-          Ok(output)
-        } else {
-          Ok(Vec::new())
+        match expressions.first() {
+          Some(row) => output_refs(row),
+          None => Ok(Vec::new()),
         }
       },
-      LogicalPlan::Project(ref expressions, _) => {
-        let ctx = Rc::new(ExpressionContext::new(Vec::new()));
-        let mut output = Vec::new();
-        for expr in expressions.as_ref() {
-          output.push((ctx.clone(), expr.clone()));
-        }
-        Ok(output)
-      },
+      LogicalPlan::Project(ref expressions, _) => output_refs(expressions),
       LogicalPlan::Subquery(ref alias, ref child) => {
         let ctx = Rc::new(ExpressionContext::new(vec![alias.to_string()]));
         let mut output = child.output()?;
@@ -1355,6 +1384,10 @@ pub mod dsl {
   pub use super::JoinType;
 
   // Expressions.
+
+  pub fn input_ref(index: usize, name: &str, tpe: Type, nullable: bool) -> Expression {
+    Expression::InputRef(index, Rc::new(name.to_string()), Rc::new(tpe), nullable)
+  }
 
   pub fn qualified_identifier(parts: Vec<&str>, name: &str) -> Expression {
     Expression::Identifier(
@@ -2303,5 +2336,57 @@ pub mod tests {
 
     let expr = equals(alias(identifier("a"), "A"), _minus(int(2)));
     assert_eq!(trees::plan_output(&expr), "($a as A) = (-2)");
+  }
+
+  #[test]
+  fn test_plan_input_ref_properties() {
+    let expr = input_ref(2, "x", Type::BIGINT, true);
+    assert_eq!(expr.name(), "x");
+    assert_eq!(expr.data_type(), Ok(Type::BIGINT));
+    assert_eq!(expr.nullable(), Ok(true));
+    assert_eq!(trees::plan_output(&expr), "x:#2:BIGINT");
+    assert!(trees::TreeNode::children(&expr).is_empty());
+
+    let expr = input_ref(0, "y", Type::TEXT, false);
+    assert_eq!(expr.nullable(), Ok(false));
+  }
+
+  #[test]
+  fn test_plan_project_output_is_positional() {
+    // The output of a projection refers to positions in its own row, not to the expressions
+    // that define it.
+    let plan = LogicalPlan::Project(
+      Rc::new(vec![
+        alias(add(int(1), int(2)), "x"),
+        Expression::Null,
+        cast(int(1), Type::BIGINT),
+      ]),
+      Rc::new(LogicalPlan::LocalRelation(Rc::new(vec![vec![]]))),
+    );
+    let output: Vec<Expression> = plan.output().unwrap().into_iter().map(|(_, e)| e).collect();
+    assert_eq!(
+      output,
+      vec![
+        input_ref(0, "x", Type::INT, false),
+        input_ref(1, DEFAULT_EXPRESSION_NAME, Type::NULL, true),
+        input_ref(2, DEFAULT_EXPRESSION_NAME, Type::BIGINT, false),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_plan_local_relation_output_is_positional() {
+    let plan = LogicalPlan::LocalRelation(Rc::new(vec![
+      vec![alias(int(1), "a"), string("b")],
+      vec![int(2), string("c")],
+    ]));
+    let output: Vec<Expression> = plan.output().unwrap().into_iter().map(|(_, e)| e).collect();
+    assert_eq!(
+      output,
+      vec![
+        input_ref(0, "a", Type::INT, false),
+        input_ref(1, DEFAULT_EXPRESSION_NAME, Type::TEXT, false),
+      ]
+    );
   }
 }

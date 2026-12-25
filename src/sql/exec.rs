@@ -34,6 +34,22 @@ enum ExprEvalResult {
   Text(String),
 }
 
+// Reads the column at position `idx` of `row` as the given type.
+fn read_column(row: &Row, idx: usize, tpe: &Type) -> Res<ExprEvalResult> {
+  if row.is_null(idx) {
+    return Ok(ExprEvalResult::Null);
+  }
+  match tpe {
+    Type::BOOL => Ok(ExprEvalResult::Bool(row.get_bool(idx))),
+    Type::INT => Ok(ExprEvalResult::Int(row.get_i32(idx))),
+    Type::BIGINT => Ok(ExprEvalResult::BigInt(row.get_i64(idx))),
+    Type::FLOAT => Ok(ExprEvalResult::Float(row.get_f32(idx))),
+    Type::DOUBLE => Ok(ExprEvalResult::Double(row.get_f64(idx))),
+    Type::TEXT => Ok(ExprEvalResult::Text(row.get_str(idx).to_string())),
+    tpe => unreachable!("Column read: unsupported column type {:?}", tpe),
+  }
+}
+
 // Recursively evaluates `expr` against the given `row`.
 //
 // The analysis pass guarantees that every `Expression` reaching this function
@@ -208,20 +224,9 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
     // Reads the column at `index` from the row. The static type comes from the
     // table schema rather than the value, so we always know which Row getter to call.
     Expression::ColumnRef(_, ref table_info, _, ref index) => {
-      let idx = *index;
-      if row.is_null(idx) {
-        return Ok(ExprEvalResult::Null);
-      }
-      match table_info.field_at(idx).data_type() {
-        Type::BOOL => Ok(ExprEvalResult::Bool(row.get_bool(idx))),
-        Type::INT => Ok(ExprEvalResult::Int(row.get_i32(idx))),
-        Type::BIGINT => Ok(ExprEvalResult::BigInt(row.get_i64(idx))),
-        Type::FLOAT => Ok(ExprEvalResult::Float(row.get_f32(idx))),
-        Type::DOUBLE => Ok(ExprEvalResult::Double(row.get_f64(idx))),
-        Type::TEXT => Ok(ExprEvalResult::Text(row.get_str(idx).to_string())),
-        tpe => unreachable!("ColumnRef: unsupported column type {:?}", tpe),
-      }
+      read_column(row, *index, table_info.field_at(*index).data_type())
     },
+    Expression::InputRef(ref index, _, ref tpe, _) => read_column(row, *index, tpe),
     // Integer division truncates toward zero (§3.3). Division by zero and
     // MIN / -1 (which would overflow) are both runtime errors (§8.5).
     // Float / double division by zero is also a runtime error (§8.5) — IEEE 754
@@ -1006,6 +1011,31 @@ mod tests {
     assert_eq!(expr_eval(&col_ref(table.clone(), 3), &row).unwrap(), ExprEvalResult::Bool(true));
     assert_eq!(expr_eval(&col_ref(table.clone(), 4), &row).unwrap(), ExprEvalResult::Float(2.5));
     assert_eq!(expr_eval(&col_ref(table.clone(), 5), &row).unwrap(), ExprEvalResult::Double(9.9));
+  }
+
+  #[test]
+  fn test_input_ref() {
+    // An InputRef reads the position of the row it is evaluated against, using its own type,
+    // independent of any base table.
+    let mut row = Row::new(3);
+    row.set_str(0, "hi");
+    row.set_i64(1, 7);
+    row.set_null(2, true);
+    let text = |i| input_ref(i, "x", Type::TEXT, true);
+    assert_eq!(
+      expr_eval(&text(0), &row).unwrap(),
+      ExprEvalResult::Text("hi".to_string())
+    );
+    assert_eq!(
+      expr_eval(&input_ref(1, "y", Type::BIGINT, false), &row).unwrap(),
+      ExprEvalResult::BigInt(7)
+    );
+    assert_eq!(expr_eval(&text(2), &row).unwrap(), ExprEvalResult::Null);
+    // It composes with other expressions.
+    assert_eq!(
+      expr_eval(&add(input_ref(1, "y", Type::BIGINT, false), bigint(1)), &row).unwrap(),
+      ExprEvalResult::BigInt(8)
+    );
   }
 
   #[test]

@@ -979,3 +979,105 @@ fn test_order_by_parse_errors() {
   query_err(&mut db, "SELECT a FROM t ORDER a", "Expected BY after ORDER");
   query_err(&mut db, "SELECT * FROM t JOIN u", "Expected ON after the joined table");
 }
+
+//=====================================================
+// Column positions above projections and subqueries
+//=====================================================
+
+fn setup_ab() -> Database {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT, b INT)");
+  query(&mut db, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+  db
+}
+
+#[test]
+fn test_subquery_reordered_columns_select() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT a FROM (SELECT b, a FROM t) s");
+  assert_rows(&rows, &[&[Val::Int(1)], &[Val::Int(2)], &[Val::Int(3)]]);
+}
+
+#[test]
+fn test_subquery_reordered_columns_star() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT * FROM (SELECT b, a FROM t) s");
+  assert_rows(
+    &rows,
+    &[&[Val::Int(10), Val::Int(1)], &[Val::Int(20), Val::Int(2)], &[Val::Int(30), Val::Int(3)]]
+  );
+}
+
+#[test]
+fn test_subquery_reordered_columns_filter() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT * FROM (SELECT b, a FROM t) s WHERE a > 1");
+  assert_rows(&rows, &[&[Val::Int(20), Val::Int(2)], &[Val::Int(30), Val::Int(3)]]);
+}
+
+#[test]
+fn test_subquery_aliased_expression_not_recomputed() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT * FROM (SELECT a + 1 AS x FROM t) s WHERE x > 2");
+  assert_rows(&rows, &[&[Val::Int(3)], &[Val::Int(4)]]);
+  let rows = query(&mut db, "SELECT x + 1 FROM (SELECT a + 1 AS x FROM t) s");
+  assert_rows(&rows, &[&[Val::Int(3)], &[Val::Int(4)], &[Val::Int(5)]]);
+}
+
+#[test]
+fn test_subquery_column_dropped_and_reordered() {
+  let mut db = setup_ab();
+  query(&mut db, "CREATE TABLE w (a INT, b TEXT, c INT)");
+  query(&mut db, "INSERT INTO w VALUES (1, 'x', 100), (2, 'y', 200)");
+  let rows = query(&mut db, "SELECT c, b FROM (SELECT c, a, b FROM w) s");
+  assert_rows(&rows, &[&[Val::Int(100), Val::Text("x")], &[Val::Int(200), Val::Text("y")]]);
+}
+
+#[test]
+fn test_subquery_nested() {
+  let mut db = setup_ab();
+  let rows = query(
+    &mut db,
+    "SELECT q FROM (SELECT b AS p, a AS q FROM (SELECT b, a FROM t) s) r WHERE p > 10"
+  );
+  assert_rows(&rows, &[&[Val::Int(2)], &[Val::Int(3)]]);
+}
+
+#[test]
+fn test_subquery_constant_columns() {
+  let mut db = setup();
+  let rows = query(&mut db, "SELECT y, x FROM (SELECT 1 AS x, 'k' AS y) s");
+  assert_rows(&rows, &[&[Val::Text("k"), Val::Int(1)]]);
+}
+
+#[test]
+fn test_insert_values_widening_keeps_every_row() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a BIGINT, b INT)");
+  query(&mut db, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+  let rows = query(&mut db, "SELECT * FROM t");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::BigInt(1), Val::Int(10)],
+      &[Val::BigInt(2), Val::Int(20)],
+      &[Val::BigInt(3), Val::Int(30)],
+    ]
+  );
+}
+
+#[test]
+fn test_insert_select_reordered_columns_with_widening() {
+  let mut db = setup_ab();
+  query(&mut db, "CREATE TABLE u (x BIGINT, y INT)");
+  query(&mut db, "INSERT INTO u (y, x) SELECT b, a FROM t");
+  let rows = query(&mut db, "SELECT * FROM u");
+  assert_rows(
+    &rows,
+    &[
+      &[Val::BigInt(1), Val::Int(10)],
+      &[Val::BigInt(2), Val::Int(20)],
+      &[Val::BigInt(3), Val::Int(30)],
+    ]
+  );
+}
