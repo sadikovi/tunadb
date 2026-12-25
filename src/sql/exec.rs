@@ -10,6 +10,7 @@ use crate::sql::catalog::{
   INFORMATION_SCHEMA_RELATIONS,
   INFORMATION_SCHEMA_SCHEMATA,
 };
+use crate::sql::mem::{MemSize, MemoryPool, Reservation};
 use crate::sql::plan::{Expression, LogicalPlan, PhysicalPlan};
 use crate::sql::trees;
 use crate::sql::row::Row;
@@ -490,7 +491,7 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
 
 pub enum RowIter {
   EmptyIter,
-  FromVecIter { rows: Vec<Row> },
+  FromVecIter { rows: Vec<Row>, reservation: Reservation },
   FilterIter { is_stopped: bool, expr: Rc<Expression>, parent: Box<RowIter> },
   LimitIter { is_stopped: bool, limit: usize, parent: Box<RowIter> },
   ProjectIter { is_stopped: bool, exprs: Rc<Vec<Expression>>, parent: Box<RowIter> },
@@ -504,11 +505,15 @@ impl RowIter {
     Self::EmptyIter
   }
 
-  // Returns an iterator from the vector of rows.
-  #[inline]
-  fn from_vec(mut rows: Vec<Row>) -> Self {
+  // Returns an iterator over the buffered rows.
+  // The rows are already allocated, so their size is charged to the pool after the fact; if
+  // the pool cannot cover it, an error is returned. Memory is released as rows are consumed
+  // and the remainder is released when the iterator is dropped.
+  fn from_vec(pool: &Rc<MemoryPool>, owner: &'static str, mut rows: Vec<Row>) -> Res<Self> {
+    let mut reservation = pool.reservation(owner);
+    reservation.grow(rows.mem_size())?;
     rows.reverse();
-    Self::FromVecIter { rows: rows }
+    Ok(Self::FromVecIter { rows, reservation })
   }
 
   // Returns an iterator that yields only rows for which `expr` evaluates to true.
@@ -534,7 +539,11 @@ impl Iterator for RowIter {
   fn next(&mut self) -> Option<Self::Item> {
     match self {
       RowIter::EmptyIter => None,
-      RowIter::FromVecIter { rows } => rows.pop().map(Ok),
+      RowIter::FromVecIter { rows, reservation } => {
+        let row = rows.pop()?;
+        reservation.shrink(row.mem_size());
+        Some(Ok(row))
+      },
       RowIter::FilterIter { ref mut is_stopped, ref expr, parent } => {
         while !*is_stopped {
           match parent.next() {
@@ -643,7 +652,12 @@ impl Iterator for RowIter {
 impl FusedIterator for RowIter {}
 
 // Executes a system view scan and returns rows built from catalog metadata.
-fn scan_system_view(txn: &TransactionRef, view_name: &str) -> Res<RowIter> {
+fn scan_system_view(
+  session: &Session,
+  txn: &TransactionRef,
+  view_name: &str,
+) -> Res<RowIter> {
+  let pool = session.memory_pool();
   match view_name {
     INFORMATION_SCHEMA_SCHEMATA => {
       let rows = catalog::list_schemas(txn)?
@@ -653,7 +667,7 @@ fn scan_system_view(txn: &TransactionRef, view_name: &str) -> Res<RowIter> {
           row
         })
         .collect();
-      Ok(RowIter::from_vec(rows))
+      RowIter::from_vec(pool, "SystemView", rows)
     },
     INFORMATION_SCHEMA_RELATIONS => {
       let mut rows = Vec::new();
@@ -670,7 +684,7 @@ fn scan_system_view(txn: &TransactionRef, view_name: &str) -> Res<RowIter> {
           rows.push(row);
         }
       }
-      Ok(RowIter::from_vec(rows))
+      RowIter::from_vec(pool, "SystemView", rows)
     },
     INFORMATION_SCHEMA_COLUMNS => {
       let mut rows = Vec::new();
@@ -690,7 +704,7 @@ fn scan_system_view(txn: &TransactionRef, view_name: &str) -> Res<RowIter> {
           }
         }
       }
-      Ok(RowIter::from_vec(rows))
+      RowIter::from_vec(pool, "SystemView", rows)
     },
     name => unreachable!("Unknown system view: {}", name),
   }
@@ -743,7 +757,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       }
       let mut row = Row::new(1);
       row.set_i64(0, rows_affected);
-      Ok(RowIter::from_vec(vec![row]))
+      RowIter::from_vec(session.memory_pool(), "DeleteFrom", vec![row])
     },
     PhysicalPlan::DropSchema(ref schema_info, cascade) => {
       match catalog::drop_schema(txn, schema_info.schema_name(), *cascade, false) {
@@ -776,7 +790,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
         row.set_str(0, &line);
         row
       }).collect();
-      Ok(RowIter::from_vec(rows))
+      RowIter::from_vec(session.memory_pool(), "Explain", rows)
     },
     PhysicalPlan::Filter(ref expression, ref child) => {
       let child_iter = execute(session, txn, child)?;
@@ -823,7 +837,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       }
       let mut row = Row::new(1);
       row.set_i64(0, rows_affected);
-      Ok(RowIter::from_vec(vec![row]))
+      RowIter::from_vec(session.memory_pool(), "InsertInto", vec![row])
     },
     PhysicalPlan::Limit(ref limit, ref child) => {
       let child_iter = execute(session, txn, child)?;
@@ -847,7 +861,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
         }
         rows.push(row);
       }
-      Ok(RowIter::from_vec(rows))
+      RowIter::from_vec(session.memory_pool(), "LocalRelation", rows)
     },
     PhysicalPlan::Project(ref expressions, ref child) => {
       let child_iter = execute(session, txn, child)?;
@@ -855,7 +869,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
     },
     PhysicalPlan::SeqScan(ref _schema_info, ref table_info) => {
       match table_info.relation_type() {
-        RelationType::SYSTEM_VIEW => scan_system_view(txn, table_info.relation_name()),
+        RelationType::SYSTEM_VIEW => scan_system_view(session, txn, table_info.relation_name()),
         RelationType::TABLE => match catalog::get_relation_data(&txn, table_info) {
           Some(mut set) => {
             let iter = set.list(None, None);
@@ -873,6 +887,7 @@ mod tests {
   use std::rc::Rc;
   use super::{ExprEvalResult, RowIter, execute, expr_eval};
   use crate::common::error::Error;
+  use crate::sql::mem::{MemSize, MemoryPool};
   use crate::sql::catalog::{
     self,
     RelationInfo,
@@ -1283,6 +1298,11 @@ mod tests {
   // RowIter
   //=========
 
+  // Creates a buffered iterator backed by an effectively unlimited pool.
+  fn vec_iter(rows: Vec<Row>) -> RowIter {
+    RowIter::from_vec(&MemoryPool::new(usize::MAX), "test", rows).unwrap()
+  }
+
   fn int_row(value: i32) -> Row {
     let mut row = Row::new(1);
     row.set_i32(0, value);
@@ -1297,7 +1317,7 @@ mod tests {
   fn error_iter() -> RowIter {
     RowIter::filter(
       Rc::new(divide(int(1), int(0))),
-      RowIter::from_vec(vec![int_row(1)]),
+      vec_iter(vec![int_row(1)]),
     )
   }
 
@@ -1310,13 +1330,13 @@ mod tests {
 
   #[test]
   fn test_row_iter_from_vec_empty() {
-    let mut iter = RowIter::from_vec(vec![]);
+    let mut iter = vec_iter(vec![]);
     assert!(iter.next().is_none());
   }
 
   #[test]
   fn test_row_iter_from_vec_preserves_order() {
-    let mut iter = RowIter::from_vec(vec![int_row(1), int_row(2), int_row(3)]);
+    let mut iter = vec_iter(vec![int_row(1), int_row(2), int_row(3)]);
     assert_eq!(row_val(iter.next()), 1);
     assert_eq!(row_val(iter.next()), 2);
     assert_eq!(row_val(iter.next()), 3);
@@ -1327,7 +1347,7 @@ mod tests {
   fn test_row_iter_filter_all_pass() {
     let mut iter = RowIter::filter(
       Rc::new(boolean(true)),
-      RowIter::from_vec(vec![int_row(1), int_row(2)]),
+      vec_iter(vec![int_row(1), int_row(2)]),
     );
     assert_eq!(row_val(iter.next()), 1);
     assert_eq!(row_val(iter.next()), 2);
@@ -1338,7 +1358,7 @@ mod tests {
   fn test_row_iter_filter_none_pass() {
     let mut iter = RowIter::filter(
       Rc::new(boolean(false)),
-      RowIter::from_vec(vec![int_row(1), int_row(2)]),
+      vec_iter(vec![int_row(1), int_row(2)]),
     );
     assert!(iter.next().is_none());
   }
@@ -1349,7 +1369,7 @@ mod tests {
     let expr = equals(col_ref(table, 0), int(2));
     let mut iter = RowIter::filter(
       Rc::new(expr),
-      RowIter::from_vec(vec![int_row(1), int_row(2), int_row(3)]),
+      vec_iter(vec![int_row(1), int_row(2), int_row(3)]),
     );
     assert_eq!(row_val(iter.next()), 2);
     assert!(iter.next().is_none());
@@ -1359,7 +1379,7 @@ mod tests {
   fn test_row_iter_filter_stops_after_error() {
     let mut iter = RowIter::filter(
       Rc::new(divide(int(1), int(0))),
-      RowIter::from_vec(vec![int_row(1), int_row(2)]),
+      vec_iter(vec![int_row(1), int_row(2)]),
     );
     assert!(matches!(iter.next(), Some(Err(Error::SQLExecutionError(_)))));
     assert!(iter.next().is_none());
@@ -1374,7 +1394,7 @@ mod tests {
 
   #[test]
   fn test_row_iter_limit_basic() {
-    let mut iter = RowIter::limit(2, RowIter::from_vec(vec![int_row(1), int_row(2), int_row(3)]));
+    let mut iter = RowIter::limit(2, vec_iter(vec![int_row(1), int_row(2), int_row(3)]));
     assert_eq!(row_val(iter.next()), 1);
     assert_eq!(row_val(iter.next()), 2);
     assert!(iter.next().is_none());
@@ -1382,13 +1402,13 @@ mod tests {
 
   #[test]
   fn test_row_iter_limit_zero() {
-    let mut iter = RowIter::limit(0, RowIter::from_vec(vec![int_row(1)]));
+    let mut iter = RowIter::limit(0, vec_iter(vec![int_row(1)]));
     assert!(iter.next().is_none());
   }
 
   #[test]
   fn test_row_iter_limit_exceeds_rows() {
-    let mut iter = RowIter::limit(10, RowIter::from_vec(vec![int_row(1), int_row(2)]));
+    let mut iter = RowIter::limit(10, vec_iter(vec![int_row(1), int_row(2)]));
     assert_eq!(row_val(iter.next()), 1);
     assert_eq!(row_val(iter.next()), 2);
     assert!(iter.next().is_none());
@@ -1496,6 +1516,54 @@ mod tests {
     assert_eq!(rows[0].get_str(1), "hello");
     assert_eq!(rows[1].get_i32(0), 2);
     assert_eq!(rows[1].get_str(1), "world");
+  }
+
+  #[test]
+  fn test_row_iter_from_vec_charges_and_releases_memory() {
+    let pool = MemoryPool::new(usize::MAX);
+    let rows = vec![int_row(1), int_row(2), int_row(3)];
+    let total = rows.mem_size();
+    let mut iter = RowIter::from_vec(&pool, "test", rows).unwrap();
+    assert_eq!(pool.used(), total);
+    // Consuming rows returns their memory to the pool.
+    let first = row_val(iter.next());
+    assert_eq!(first, 1);
+    assert!(pool.used() < total);
+    // Dropping the iterator returns the remainder.
+    drop(iter);
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_row_iter_from_vec_exceeds_pool() {
+    let pool = MemoryPool::new(1);
+    let err = RowIter::from_vec(&pool, "test", vec![int_row(1)]).err().unwrap();
+    assert!(err.to_string().contains("Memory limit exceeded in test"), "{}", err);
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_exec_local_relation_memory_limit() {
+    let mut dbc = init_db();
+    dbc.with_txn(false, |txn| {
+      let session = Session::builder().with_memory_pool(MemoryPool::new(1)).build();
+      let plan = PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1)]]));
+      let err = execute(&session, &txn, &plan).err().unwrap();
+      assert!(err.to_string().contains("Memory limit exceeded in LocalRelation"), "{}", err);
+    });
+  }
+
+  #[test]
+  fn test_exec_local_relation_releases_memory() {
+    let mut dbc = init_db();
+    dbc.with_txn(false, |txn| {
+      let session = Session::builder().build();
+      let plan = PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1)], vec![int(2)]]));
+      let iter = execute(&session, &txn, &plan).unwrap();
+      assert!(session.memory_pool().used() > 0);
+      assert_eq!(collect_rows(iter).len(), 2);
+      assert_eq!(session.memory_pool().used(), 0);
+    });
   }
 
   #[test]
