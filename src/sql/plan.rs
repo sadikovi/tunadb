@@ -653,6 +653,44 @@ impl TreeNode<Expression> for Expression {
   }
 }
 
+// Type of the join between two relations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JoinType {
+  Inner,
+  Left,
+  Right,
+  Full,
+  Cross,
+}
+
+impl fmt::Display for JoinType {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      JoinType::Inner => write!(f, "Inner"),
+      JoinType::Left => write!(f, "Left"),
+      JoinType::Right => write!(f, "Right"),
+      JoinType::Full => write!(f, "Full"),
+      JoinType::Cross => write!(f, "Cross"),
+    }
+  }
+}
+
+// A single ORDER BY item. Null placement is always explicit: when the query does not specify
+// NULLS FIRST / NULLS LAST, the parser applies the default (NULLs are the largest values,
+// i.e. last for ASC and first for DESC).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortKey {
+  pub expr: Rc<Expression>,
+  pub ascending: bool,
+  pub nulls_first: bool,
+}
+
+impl SortKey {
+  pub fn new(expr: Expression, ascending: bool, nulls_first: bool) -> Self {
+    Self { expr: Rc::new(expr), ascending, nulls_first }
+  }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum LogicalPlan {
   CreateSchema(Rc<String> /* schema name */),
@@ -685,6 +723,11 @@ pub enum LogicalPlan {
     Rc<RelationInfo> /* table info */,
     Option<Rc<String>> /* alias */,
   ),
+  UnresolvedAggregate(
+    Rc<Vec<Expression>> /* grouping expressions, empty if there is no GROUP BY */,
+    Rc<Vec<Expression>> /* output (select) expressions */,
+    Rc<LogicalPlan> /* child */,
+  ),
   UnresolvedCreateSchema(Rc<String> /* schema name */),
   UnresolvedCreateTable(
     Option<Rc<String>> /* schema name */,
@@ -706,12 +749,19 @@ pub enum LogicalPlan {
     Rc<Vec<String>> /* columns */,
     Rc<LogicalPlan> /* query */,
   ),
+  UnresolvedJoin(
+    JoinType /* join type */,
+    Option<Rc<Expression>> /* join condition, None for CROSS JOIN */,
+    Rc<LogicalPlan> /* left child */,
+    Rc<LogicalPlan> /* right child */,
+  ),
   UnresolvedLimit(usize /* limit */, Rc<LogicalPlan> /* child */),
   UnresolvedLocalRelation(Rc<Vec<Vec<Expression>>> /* expressions */),
   UnresolvedProject(Rc<Vec<Expression>> /* expressions */, Rc<LogicalPlan> /* child */),
   UnresolvedDescribe(Option<Rc<String>> /* optional schema name */, Rc<String> /* table name */),
   UnresolvedShowSchemas,
   UnresolvedShowTables(Option<Rc<String>> /* schema */),
+  UnresolvedSort(Rc<Vec<SortKey>> /* sort keys */, Rc<LogicalPlan> /* child */),
   UnresolvedSubquery(Option<Rc<String>> /* alias */, Rc<LogicalPlan> /* child */),
   UnresolvedTableScan(
     Option<Rc<String>> /* optional schema name */,
@@ -786,6 +836,9 @@ impl LogicalPlan {
         }
         Ok(expressions)
       },
+      LogicalPlan::UnresolvedAggregate(_, _, _) => {
+        Err(Error::SQLAnalysisError("UnresolvedAggregate".to_string()))
+      },
       LogicalPlan::UnresolvedCreateSchema(_) => {
         Err(Error::SQLAnalysisError("UnresolvedCreateSchema".to_string()))
       },
@@ -810,6 +863,9 @@ impl LogicalPlan {
       LogicalPlan::UnresolvedInsertInto(_, _, _, _) => {
         Err(Error::SQLAnalysisError("UnresolvedInsertInto".to_string()))
       },
+      LogicalPlan::UnresolvedJoin(_, _, _, _) => {
+        Err(Error::SQLAnalysisError("UnresolvedJoin".to_string()))
+      },
       LogicalPlan::UnresolvedLimit(_, _) => {
         Err(Error::SQLAnalysisError("UnresolvedLimit".to_string()))
       },
@@ -827,6 +883,9 @@ impl LogicalPlan {
       },
       LogicalPlan::UnresolvedShowTables(_) => {
         Err(Error::SQLAnalysisError("UnresolvedShowTables".to_string()))
+      },
+      LogicalPlan::UnresolvedSort(_, _) => {
+        Err(Error::SQLAnalysisError("UnresolvedSort".to_string()))
       },
       LogicalPlan::UnresolvedSubquery(_, _) => {
         Err(Error::SQLAnalysisError("UnresolvedSubquery".to_string()))
@@ -885,6 +944,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
           alias
         )
       },
+      LogicalPlan::UnresolvedAggregate(_, _, _) => write!(f, "UnresolvedAggregate"),
       LogicalPlan::UnresolvedCreateSchema(_) => write!(f, "UnresolvedCreateSchema"),
       LogicalPlan::UnresolvedCreateTable(_, _, _) => write!(f, "UnresolvedCreateTable"),
       LogicalPlan::UnresolvedDeleteFrom(_) => write!(f, "UnresolvedDeleteFrom"),
@@ -893,12 +953,16 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::UnresolvedExplain(_, _, _) => write!(f, "UnresolvedExplain"),
       LogicalPlan::UnresolvedFilter(_, _) => write!(f, "UnresolvedFilter"),
       LogicalPlan::UnresolvedInsertInto(_, _, _, _) => write!(f, "UnresolvedInsertInto"),
+      LogicalPlan::UnresolvedJoin(join_type, _, _, _) => {
+        write!(f, "UnresolvedJoin({})", join_type)
+      },
       LogicalPlan::UnresolvedLimit(_, _) => write!(f, "UnresolvedLimit"),
       LogicalPlan::UnresolvedLocalRelation(_) => write!(f, "UnresolvedLocalRelation"),
       LogicalPlan::UnresolvedProject(_, _) => write!(f, "UnresolvedProject"),
       LogicalPlan::UnresolvedDescribe(_, _) => write!(f, "UnresolvedDescribe"),
       LogicalPlan::UnresolvedShowSchemas => write!(f, "UnresolvedShowSchemas"),
       LogicalPlan::UnresolvedShowTables(_) => write!(f, "UnresolvedShowTables"),
+      LogicalPlan::UnresolvedSort(_, _) => write!(f, "UnresolvedSort"),
       LogicalPlan::UnresolvedSubquery(_, _) => write!(f, "UnresolvedSubquery"),
       LogicalPlan::UnresolvedTableScan(_, _, _) => write!(f, "UnresolvedTableScan"),
     }
@@ -925,6 +989,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::Project(_, ref child) => vec![child],
       LogicalPlan::Subquery(_, ref child) => vec![child],
       LogicalPlan::TableScan(_, _, _) => Vec::new(),
+      LogicalPlan::UnresolvedAggregate(_, _, ref child) => vec![child],
       LogicalPlan::UnresolvedCreateSchema(_) => Vec::new(),
       LogicalPlan::UnresolvedCreateTable(_, _, _) => Vec::new(),
       LogicalPlan::UnresolvedDeleteFrom(ref child) => vec![child],
@@ -933,12 +998,14 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::UnresolvedExplain(_, _, ref child) => vec![child],
       LogicalPlan::UnresolvedFilter(_, ref child) => vec![child],
       LogicalPlan::UnresolvedInsertInto(_, _, _, ref query) => vec![query],
+      LogicalPlan::UnresolvedJoin(_, _, ref left, ref right) => vec![left, right],
       LogicalPlan::UnresolvedLimit(_, ref child) => vec![child],
       LogicalPlan::UnresolvedLocalRelation(_) => Vec::new(),
       LogicalPlan::UnresolvedProject(_, ref child) => vec![child],
       LogicalPlan::UnresolvedDescribe(_, _) => Vec::new(),
       LogicalPlan::UnresolvedShowSchemas => Vec::new(),
       LogicalPlan::UnresolvedShowTables(_) => Vec::new(),
+      LogicalPlan::UnresolvedSort(_, ref child) => vec![child],
       LogicalPlan::UnresolvedSubquery(_, ref child) => vec![child],
       LogicalPlan::UnresolvedTableScan(_, _, _) => Vec::new(),
     }
@@ -998,6 +1065,10 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::TableScan(ref schema_info, ref table_info, ref table_alias) => {
         LogicalPlan::TableScan(schema_info.clone(), table_info.clone(), table_alias.clone())
       },
+      LogicalPlan::UnresolvedAggregate(ref groups, ref exprs, _) => {
+        let child = get_unary!("UnresolvedAggregate", children);
+        LogicalPlan::UnresolvedAggregate(groups.clone(), exprs.clone(), Rc::new(child))
+      },
       LogicalPlan::UnresolvedCreateSchema(ref schema_name) => {
         LogicalPlan::UnresolvedCreateSchema(schema_name.clone())
       },
@@ -1031,6 +1102,15 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
           Rc::new(child)
         )
       },
+      LogicalPlan::UnresolvedJoin(join_type, ref condition, _, _) => {
+        let (left, right) = get_binary!("UnresolvedJoin", children);
+        LogicalPlan::UnresolvedJoin(
+          *join_type,
+          condition.clone(),
+          Rc::new(left),
+          Rc::new(right)
+        )
+      },
       LogicalPlan::UnresolvedLimit(limit, _) => {
         let child = get_unary!("UnresolvedLimit", children);
         LogicalPlan::UnresolvedLimit(*limit, Rc::new(child))
@@ -1048,6 +1128,10 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::UnresolvedShowSchemas => LogicalPlan::UnresolvedShowSchemas,
       LogicalPlan::UnresolvedShowTables(ref schema_name) => {
         LogicalPlan::UnresolvedShowTables(schema_name.clone())
+      },
+      LogicalPlan::UnresolvedSort(ref keys, _) => {
+        let child = get_unary!("UnresolvedSort", children);
+        LogicalPlan::UnresolvedSort(keys.clone(), Rc::new(child))
       },
       LogicalPlan::UnresolvedSubquery(ref alias, _) => {
         let child = get_unary!("UnresolvedSubquery", children);
@@ -1267,7 +1351,8 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
 
 pub mod dsl {
   use std::rc::Rc;
-  use super::{Expression, Fields, LogicalPlan, Type};
+  use super::{Expression, Fields, LogicalPlan, SortKey, Type};
+  pub use super::JoinType;
 
   // Expressions.
 
@@ -1409,6 +1494,36 @@ pub mod dsl {
   }
 
   // LogicalPlan nodes.
+
+  pub fn aggregate(
+    groups: Vec<Expression>,
+    expressions: Vec<Expression>,
+    child: LogicalPlan
+  ) -> LogicalPlan {
+    LogicalPlan::UnresolvedAggregate(Rc::new(groups), Rc::new(expressions), Rc::new(child))
+  }
+
+  pub fn join(
+    join_type: JoinType,
+    condition: Option<Expression>,
+    left: LogicalPlan,
+    right: LogicalPlan
+  ) -> LogicalPlan {
+    LogicalPlan::UnresolvedJoin(
+      join_type,
+      condition.map(Rc::new),
+      Rc::new(left),
+      Rc::new(right)
+    )
+  }
+
+  pub fn sort(keys: Vec<SortKey>, child: LogicalPlan) -> LogicalPlan {
+    LogicalPlan::UnresolvedSort(Rc::new(keys), Rc::new(child))
+  }
+
+  pub fn sort_key(expr: Expression, ascending: bool, nulls_first: bool) -> SortKey {
+    SortKey::new(expr, ascending, nulls_first)
+  }
 
   pub fn create_schema(schema: &str) -> LogicalPlan {
     LogicalPlan::UnresolvedCreateSchema(Rc::new(schema.to_string()))

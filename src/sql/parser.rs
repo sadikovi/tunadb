@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 use crate::common::error::{Error, Res};
-use crate::sql::plan::{Expression, LogicalPlan};
+use crate::sql::plan::{Expression, JoinType, LogicalPlan, SortKey};
 use crate::sql::scanner::{Scanner, Token, TokenType};
 use crate::sql::types::{Field, Fields, Type};
 
@@ -514,6 +514,69 @@ impl<'a> Parser<'a> {
     Ok(expressions)
   }
 
+  // Parses a comma-separated list of expressions without aliases, e.g. for GROUP BY.
+  #[inline]
+  fn expressions(&mut self) -> Res<Vec<Expression>> {
+    let mut expressions = vec![self.expression()?];
+    while self.matches(TokenType::COMMA)? {
+      expressions.push(self.expression()?);
+    }
+    Ok(expressions)
+  }
+
+  // Parses the FROM clause of a SELECT: a table reference followed by any number of joins.
+  // Joins are left-associative: `a JOIN b ON .. JOIN c ON ..` is `(a JOIN b) JOIN c`.
+  //   FROM a, b                              (cross join)
+  //   FROM a [INNER] JOIN b ON <condition>
+  //   FROM a LEFT|RIGHT|FULL [OUTER] JOIN b ON <condition>
+  //   FROM a CROSS JOIN b
+  #[inline]
+  fn from_clause(&mut self) -> Res<LogicalPlan> {
+    let mut plan = self.from_statement()?;
+
+    loop {
+      let join_type = if self.matches(TokenType::COMMA)? {
+        // The comma is a cross join without the JOIN keyword.
+        let right = self.from_statement()?;
+        plan = LogicalPlan::UnresolvedJoin(JoinType::Cross, None, Rc::new(plan), Rc::new(right));
+        continue;
+      } else if self.matches(TokenType::CROSS)? {
+        self.consume(TokenType::JOIN, "Expected JOIN after CROSS")?;
+        JoinType::Cross
+      } else if self.matches(TokenType::INNER)? {
+        self.consume(TokenType::JOIN, "Expected JOIN after INNER")?;
+        JoinType::Inner
+      } else if self.matches(TokenType::LEFT)? {
+        self.matches(TokenType::OUTER)?;
+        self.consume(TokenType::JOIN, "Expected JOIN after LEFT")?;
+        JoinType::Left
+      } else if self.matches(TokenType::RIGHT)? {
+        self.matches(TokenType::OUTER)?;
+        self.consume(TokenType::JOIN, "Expected JOIN after RIGHT")?;
+        JoinType::Right
+      } else if self.matches(TokenType::FULL)? {
+        self.matches(TokenType::OUTER)?;
+        self.consume(TokenType::JOIN, "Expected JOIN after FULL")?;
+        JoinType::Full
+      } else if self.matches(TokenType::JOIN)? {
+        JoinType::Inner
+      } else {
+        break;
+      };
+
+      let right = self.from_statement()?;
+      let condition = if join_type == JoinType::Cross {
+        None
+      } else {
+        self.consume(TokenType::ON, "Expected ON after the joined table")?;
+        Some(Rc::new(self.expression()?))
+      };
+      plan = LogicalPlan::UnresolvedJoin(join_type, condition, Rc::new(plan), Rc::new(right));
+    }
+
+    Ok(plan)
+  }
+
   #[inline]
   fn from_statement(&mut self) -> Res<LogicalPlan> {
     // FROM <table reference>
@@ -542,6 +605,49 @@ impl<'a> Parser<'a> {
   }
 
   #[inline]
+  fn order_by_statement(&mut self, plan: LogicalPlan) -> Res<LogicalPlan> {
+    // ORDER BY <expression> [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]
+    // When NULLS is not specified, NULLs are treated as the largest values: they go last for
+    // ASC and first for DESC.
+    // NULLS, FIRST and LAST are not reserved words, so they are matched as identifiers.
+    let mut keys = Vec::new();
+    loop {
+      let expr = self.expression()?;
+      let ascending = if self.matches(TokenType::DESC)? {
+        false
+      } else {
+        self.matches(TokenType::ASC)?;
+        true
+      };
+
+      let is_nulls = self.check(TokenType::IDENTIFIER)
+        && self.current.value(&self.sql).eq_ignore_ascii_case("nulls");
+      let nulls_first = if is_nulls {
+        self.advance()?;
+        let token = self.consume(TokenType::IDENTIFIER, "Expected FIRST or LAST after NULLS")?;
+        let value = token.value(&self.sql);
+        if value.eq_ignore_ascii_case("first") {
+          true
+        } else if value.eq_ignore_ascii_case("last") {
+          false
+        } else {
+          return Err(self.error_at(&token, "Expected FIRST or LAST after NULLS"));
+        }
+      } else {
+        !ascending
+      };
+
+      keys.push(SortKey::new(expr, ascending, nulls_first));
+
+      if !self.matches(TokenType::COMMA)? {
+        break;
+      }
+    }
+
+    Ok(LogicalPlan::UnresolvedSort(Rc::new(keys), Rc::new(plan)))
+  }
+
+  #[inline]
   fn limit_statement(&mut self, plan: LogicalPlan) -> Res<LogicalPlan> {
     // LIMIT <number>.
     let token = self.consume(TokenType::NUMBER, "Expected LIMIT value")?;
@@ -558,14 +664,47 @@ impl<'a> Parser<'a> {
     let expressions = self.expression_list()?;
 
     let mut plan = if self.matches(TokenType::FROM)? {
-      let mut from = self.from_statement()?;
+      let mut from = self.from_clause()?;
       if self.matches(TokenType::WHERE)? {
         from = self.where_statement(from)?;
       }
-      LogicalPlan::UnresolvedProject(Rc::new(expressions), Rc::new(from))
+
+      // GROUP BY <expression> [, ...]
+      let group_by = if self.matches(TokenType::GROUP)? {
+        self.consume(TokenType::BY, "Expected BY after GROUP")?;
+        Some(self.expressions()?)
+      } else {
+        None
+      };
+
+      // HAVING <condition>, which filters the groups.
+      let having = if self.matches(TokenType::HAVING)? {
+        Some(self.expression()?)
+      } else {
+        None
+      };
+
+      if group_by.is_none() && having.is_none() {
+        LogicalPlan::UnresolvedProject(Rc::new(expressions), Rc::new(from))
+      } else {
+        let aggregate = LogicalPlan::UnresolvedAggregate(
+          Rc::new(group_by.unwrap_or_default()),
+          Rc::new(expressions),
+          Rc::new(from),
+        );
+        match having {
+          Some(having) => LogicalPlan::UnresolvedFilter(Rc::new(having), Rc::new(aggregate)),
+          None => aggregate,
+        }
+      }
     } else {
       LogicalPlan::UnresolvedLocalRelation(Rc::new(vec![expressions]))
     };
+
+    if self.matches(TokenType::ORDER)? {
+      self.consume(TokenType::BY, "Expected BY after ORDER")?;
+      plan = self.order_by_statement(plan)?;
+    }
 
     if self.matches(TokenType::LIMIT)? {
       plan = self.limit_statement(plan)?;
@@ -1861,5 +2000,468 @@ pub mod tests {
         )
       ])
     );
+  }
+
+  //==========
+  // ORDER BY
+  //==========
+
+  #[test]
+  fn test_parser_order_by() {
+    // Defaults: ASC, with NULLs last.
+    assert_plan(
+      "select a from test order by a",
+      sort(
+        vec![sort_key(identifier("a"), true, false)],
+        project(vec![identifier("a")], from(None, "test", None))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_order_by_direction_and_nulls() {
+    // DESC defaults to NULLs first.
+    assert_plan(
+      "select a from test order by a desc",
+      sort(
+        vec![sort_key(identifier("a"), false, true)],
+        project(vec![identifier("a")], from(None, "test", None))
+      )
+    );
+
+    assert_plan(
+      "select a from test order by a asc",
+      sort(
+        vec![sort_key(identifier("a"), true, false)],
+        project(vec![identifier("a")], from(None, "test", None))
+      )
+    );
+
+    assert_plan(
+      "select a from test order by a asc nulls first, b DESC NULLS LAST, c nulls first",
+      sort(
+        vec![
+          sort_key(identifier("a"), true, true),
+          sort_key(identifier("b"), false, false),
+          sort_key(identifier("c"), true, true),
+        ],
+        project(vec![identifier("a")], from(None, "test", None))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_order_by_expressions() {
+    assert_plan(
+      "select a from test order by a + 1 desc, 2, case when b then 1 else 2 end",
+      sort(
+        vec![
+          sort_key(add(identifier("a"), int(1)), false, true),
+          sort_key(int(2), true, false),
+          sort_key(
+            case_when(vec![(identifier("b"), int(1))], Some(int(2))),
+            true,
+            false
+          ),
+        ],
+        project(vec![identifier("a")], from(None, "test", None))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_order_by_with_where_and_limit() {
+    assert_plan(
+      "select a from test where a > 1 order by a limit 10",
+      limit(
+        10,
+        sort(
+          vec![sort_key(identifier("a"), true, false)],
+          project(
+            vec![identifier("a")],
+            filter(greater_than(identifier("a"), int(1)), from(None, "test", None))
+          )
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_order_by_without_from() {
+    assert_plan(
+      "select 1 order by 1",
+      sort(vec![sort_key(int(1), true, false)], local(vec![int(1)]))
+    );
+  }
+
+  #[test]
+  fn test_parser_order_by_subquery() {
+    assert_plan(
+      "select * from (select a from test order by a desc) s order by a",
+      sort(
+        vec![sort_key(identifier("a"), true, false)],
+        project(
+          vec![star()],
+          subquery(
+            sort(
+              vec![sort_key(identifier("a"), false, true)],
+              project(vec![identifier("a")], from(None, "test", None))
+            ),
+            Some("s")
+          )
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_order_by_nulls_not_reserved() {
+    // NULLS, FIRST and LAST are not reserved words.
+    assert_plan(
+      "select nulls, first, last from test order by first, last desc",
+      sort(
+        vec![
+          sort_key(identifier("first"), true, false),
+          sort_key(identifier("last"), false, true),
+        ],
+        project(
+          vec![identifier("nulls"), identifier("first"), identifier("last")],
+          from(None, "test", None)
+        )
+      )
+    );
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected BY after ORDER")]
+  fn test_parser_order_by_missing_by() {
+    assert_plan("select a from test order a", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected FIRST or LAST after NULLS")]
+  fn test_parser_order_by_nulls_invalid() {
+    assert_plan("select a from test order by a nulls middle", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected FIRST or LAST after NULLS")]
+  fn test_parser_order_by_nulls_missing_position() {
+    assert_plan("select a from test order by a nulls", empty());
+  }
+
+  #[test]
+  #[should_panic]
+  fn test_parser_order_by_empty() {
+    assert_plan("select a from test order by", empty());
+  }
+
+  //==========
+  // GROUP BY
+  //==========
+
+  #[test]
+  fn test_parser_group_by() {
+    assert_plan(
+      "select a, b from test group by a, b",
+      aggregate(
+        vec![identifier("a"), identifier("b")],
+        vec![identifier("a"), identifier("b")],
+        from(None, "test", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_group_by_expressions() {
+    assert_plan(
+      "select a + 1 as x from test group by a + 1, b",
+      aggregate(
+        vec![add(identifier("a"), int(1)), identifier("b")],
+        vec![alias(add(identifier("a"), int(1)), "x")],
+        from(None, "test", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_group_by_where() {
+    assert_plan(
+      "select a from test where b > 1 group by a",
+      aggregate(
+        vec![identifier("a")],
+        vec![identifier("a")],
+        filter(greater_than(identifier("b"), int(1)), from(None, "test", None))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_group_by_having() {
+    // HAVING is a filter on top of the aggregate.
+    assert_plan(
+      "select a from test group by a having a > 1",
+      filter(
+        greater_than(identifier("a"), int(1)),
+        aggregate(vec![identifier("a")], vec![identifier("a")], from(None, "test", None))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_having_without_group_by() {
+    // The aggregate has no grouping expressions: the whole input is one group.
+    assert_plan(
+      "select a from test having a > 1",
+      filter(
+        greater_than(identifier("a"), int(1)),
+        aggregate(vec![], vec![identifier("a")], from(None, "test", None))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_group_by_order_by_limit() {
+    assert_plan(
+      "select a from test group by a having a > 1 order by a desc limit 5",
+      limit(
+        5,
+        sort(
+          vec![sort_key(identifier("a"), false, true)],
+          filter(
+            greater_than(identifier("a"), int(1)),
+            aggregate(vec![identifier("a")], vec![identifier("a")], from(None, "test", None))
+          )
+        )
+      )
+    );
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected BY after GROUP")]
+  fn test_parser_group_by_missing_by() {
+    assert_plan("select a from test group a", empty());
+  }
+
+  #[test]
+  #[should_panic]
+  fn test_parser_group_by_empty() {
+    assert_plan("select a from test group by", empty());
+  }
+
+  //=======
+  // JOIN
+  //=======
+
+  fn t(name: &str, alias: Option<&str>) -> LogicalPlan {
+    from(None, name, alias)
+  }
+
+  #[test]
+  fn test_parser_join_inner() {
+    let cond = equals(
+      qualified_identifier(vec!["a"], "id"),
+      qualified_identifier(vec!["b"], "id")
+    );
+    for sql in [
+      "select * from t1 a join t2 b on a.id = b.id",
+      "select * from t1 a inner join t2 b on a.id = b.id",
+      "select * from t1 as a INNER JOIN t2 as b ON a.id = b.id",
+    ] {
+      assert_plan(
+        sql,
+        project(
+          vec![star()],
+          join(JoinType::Inner, Some(cond.clone()), t("t1", Some("a")), t("t2", Some("b")))
+        )
+      );
+    }
+  }
+
+  #[test]
+  fn test_parser_join_outer() {
+    let cond = equals(identifier("x"), identifier("y"));
+    for (sql, join_type) in [
+      ("select * from t1 left join t2 on x = y", JoinType::Left),
+      ("select * from t1 left outer join t2 on x = y", JoinType::Left),
+      ("select * from t1 right join t2 on x = y", JoinType::Right),
+      ("select * from t1 RIGHT OUTER JOIN t2 ON x = y", JoinType::Right),
+      ("select * from t1 full join t2 on x = y", JoinType::Full),
+      ("select * from t1 full outer join t2 on x = y", JoinType::Full),
+    ] {
+      assert_plan(
+        sql,
+        project(
+          vec![star()],
+          join(join_type, Some(cond.clone()), t("t1", None), t("t2", None))
+        )
+      );
+    }
+  }
+
+  #[test]
+  fn test_parser_join_cross() {
+    for sql in [
+      "select * from t1 cross join t2",
+      "select * from t1, t2",
+    ] {
+      assert_plan(
+        sql,
+        project(vec![star()], join(JoinType::Cross, None, t("t1", None), t("t2", None)))
+      );
+    }
+  }
+
+  #[test]
+  fn test_parser_join_multiple_is_left_associative() {
+    assert_plan(
+      "select * from t1 join t2 on a = b left join t3 on c = d, t4",
+      project(
+        vec![star()],
+        join(
+          JoinType::Cross,
+          None,
+          join(
+            JoinType::Left,
+            Some(equals(identifier("c"), identifier("d"))),
+            join(
+              JoinType::Inner,
+              Some(equals(identifier("a"), identifier("b"))),
+              t("t1", None),
+              t("t2", None)
+            ),
+            t("t3", None)
+          ),
+          t("t4", None)
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_join_schema_qualified_and_subquery() {
+    assert_plan(
+      "select * from s.t1 join (select a from t2) q on t1.a = q.a",
+      project(
+        vec![star()],
+        join(
+          JoinType::Inner,
+          Some(equals(
+            qualified_identifier(vec!["t1"], "a"),
+            qualified_identifier(vec!["q"], "a")
+          )),
+          from(Some("s"), "t1", None),
+          subquery(project(vec![identifier("a")], t("t2", None)), Some("q"))
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_join_complex_condition() {
+    assert_plan(
+      "select * from t1 join t2 on t1.a = t2.a and t1.b > 1",
+      project(
+        vec![star()],
+        join(
+          JoinType::Inner,
+          Some(and(
+            equals(
+              qualified_identifier(vec!["t1"], "a"),
+              qualified_identifier(vec!["t2"], "a")
+            ),
+            greater_than(qualified_identifier(vec!["t1"], "b"), int(1))
+          )),
+          t("t1", None),
+          t("t2", None)
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_join_with_all_clauses() {
+    assert_plan(
+      "select t1.a from t1 join t2 on t1.a = t2.a where t2.b > 1 group by t1.a order by t1.a",
+      sort(
+        vec![sort_key(qualified_identifier(vec!["t1"], "a"), true, false)],
+        aggregate(
+          vec![qualified_identifier(vec!["t1"], "a")],
+          vec![qualified_identifier(vec!["t1"], "a")],
+          filter(
+            greater_than(qualified_identifier(vec!["t2"], "b"), int(1)),
+            join(
+              JoinType::Inner,
+              Some(equals(
+                qualified_identifier(vec!["t1"], "a"),
+                qualified_identifier(vec!["t2"], "a")
+              )),
+              t("t1", None),
+              t("t2", None)
+            )
+          )
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_join_insert_select() {
+    assert_plan(
+      "insert into x select t1.a from t1 join t2 on t1.a = t2.a",
+      insert_into_select(
+        None,
+        "x",
+        vec![],
+        project(
+          vec![qualified_identifier(vec!["t1"], "a")],
+          join(
+            JoinType::Inner,
+            Some(equals(
+              qualified_identifier(vec!["t1"], "a"),
+              qualified_identifier(vec!["t2"], "a")
+            )),
+            t("t1", None),
+            t("t2", None)
+          )
+        )
+      )
+    );
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected ON after the joined table")]
+  fn test_parser_join_missing_on() {
+    assert_plan("select * from t1 join t2", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected ON after the joined table")]
+  fn test_parser_left_join_missing_on() {
+    assert_plan("select * from t1 left join t2 where a", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected JOIN after LEFT")]
+  fn test_parser_left_missing_join() {
+    assert_plan("select * from t1 left t2", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected JOIN after CROSS")]
+  fn test_parser_cross_missing_join() {
+    assert_plan("select * from t1 cross t2", empty());
+  }
+
+  #[test]
+  #[should_panic]
+  fn test_parser_cross_join_with_on() {
+    assert_plan("select * from t1 cross join t2 on a = b", empty());
+  }
+
+  #[test]
+  #[should_panic]
+  fn test_parser_delete_from_join_not_allowed() {
+    assert_plan("delete from t1 join t2 on a = b", empty());
   }
 }

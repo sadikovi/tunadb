@@ -944,3 +944,38 @@ fn test_case_when_err_incompatible_branch_types() {
     "Incompatible CASE WHEN branch result types",
   );
 }
+
+//=====================================
+// ORDER BY / GROUP BY / JOIN (parsed only)
+//=====================================
+
+#[test]
+fn test_order_by_not_supported_yet() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  query_err(&mut db, "SELECT a FROM t ORDER BY a DESC NULLS LAST", "ORDER BY is not supported");
+}
+
+#[test]
+fn test_group_by_not_supported_yet() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  query_err(&mut db, "SELECT a FROM t GROUP BY a HAVING a > 1", "GROUP BY and HAVING");
+}
+
+#[test]
+fn test_join_not_supported_yet() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  query(&mut db, "CREATE TABLE u (a INT)");
+  query_err(&mut db, "SELECT * FROM t LEFT JOIN u ON t.a = u.a", "JOIN is not supported");
+  query_err(&mut db, "SELECT * FROM t, u", "JOIN is not supported");
+}
+
+#[test]
+fn test_order_by_parse_errors() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  query_err(&mut db, "SELECT a FROM t ORDER a", "Expected BY after ORDER");
+  query_err(&mut db, "SELECT * FROM t JOIN u", "Expected ON after the joined table");
+}

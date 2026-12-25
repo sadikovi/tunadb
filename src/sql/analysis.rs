@@ -734,6 +734,16 @@ fn analysis_resolve_nodes(
         Err(err) => Err(err),
       }
     },
+    // These nodes are parsed but not analysed or executed yet.
+    LogicalPlan::UnresolvedAggregate(_, _, _) => {
+      Err(Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string()))
+    },
+    LogicalPlan::UnresolvedJoin(_, _, _, _) => {
+      Err(Error::SQLAnalysisError("JOIN is not supported yet".to_string()))
+    },
+    LogicalPlan::UnresolvedSort(_, _) => {
+      Err(Error::SQLAnalysisError("ORDER BY is not supported yet".to_string()))
+    },
     LogicalPlan::UnresolvedLimit(ref limit, ref child) => {
       Ok(Some(LogicalPlan::Limit(*limit, child.clone())))
     },
@@ -1781,5 +1791,47 @@ mod tests {
       )
     });
     assert!(result.is_err());
+  }
+
+  fn analyse_sql_err(sql: &str) -> Error {
+    let mut dbc = init_db();
+    setup_table(&mut dbc, "t", &[("a", Type::INT), ("b", Type::INT)]);
+    setup_table(&mut dbc, "u", &[("a", Type::INT), ("c", Type::INT)]);
+    dbc.with_txn(false, |txn| {
+      let plan = crate::sql::parser::parse(sql).unwrap().pop().unwrap();
+      analyse(&Session::builder().build(), &txn, plan)
+    }).unwrap_err()
+  }
+
+  #[test]
+  fn test_analyse_order_by_not_supported() {
+    assert_eq!(
+      analyse_sql_err("select a from t order by a"),
+      Error::SQLAnalysisError("ORDER BY is not supported yet".to_string())
+    );
+  }
+
+  #[test]
+  fn test_analyse_group_by_not_supported() {
+    assert_eq!(
+      analyse_sql_err("select a from t group by a"),
+      Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string())
+    );
+    assert_eq!(
+      analyse_sql_err("select a from t having a > 1"),
+      Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string())
+    );
+  }
+
+  #[test]
+  fn test_analyse_join_not_supported() {
+    assert_eq!(
+      analyse_sql_err("select * from t join u on t.a = u.a"),
+      Error::SQLAnalysisError("JOIN is not supported yet".to_string())
+    );
+    assert_eq!(
+      analyse_sql_err("select * from t, u"),
+      Error::SQLAnalysisError("JOIN is not supported yet".to_string())
+    );
   }
 }

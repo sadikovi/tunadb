@@ -75,6 +75,17 @@ pub enum TokenType {
   WHEN,
   WHERE,
   WITH,
+  ASC,
+  CROSS,
+  DESC,
+  FULL,
+  HAVING,
+  INNER,
+  JOIN,
+  LEFT,
+  ON,
+  OUTER,
+  RIGHT,
 
   // Others.
   ERROR,
@@ -372,6 +383,28 @@ impl<'a> Scanner<'a> {
       TokenType::WHERE
     } else if self.match_keyword(b"WITH") {
       TokenType::WITH
+    } else if self.match_keyword(b"ASC") {
+      TokenType::ASC
+    } else if self.match_keyword(b"CROSS") {
+      TokenType::CROSS
+    } else if self.match_keyword(b"DESC") {
+      TokenType::DESC
+    } else if self.match_keyword(b"FULL") {
+      TokenType::FULL
+    } else if self.match_keyword(b"HAVING") {
+      TokenType::HAVING
+    } else if self.match_keyword(b"INNER") {
+      TokenType::INNER
+    } else if self.match_keyword(b"JOIN") {
+      TokenType::JOIN
+    } else if self.match_keyword(b"LEFT") {
+      TokenType::LEFT
+    } else if self.match_keyword(b"ON") {
+      TokenType::ON
+    } else if self.match_keyword(b"OUTER") {
+      TokenType::OUTER
+    } else if self.match_keyword(b"RIGHT") {
+      TokenType::RIGHT
     } else {
       TokenType::IDENTIFIER
     }
@@ -898,6 +931,36 @@ pub mod tests {
         (TokenType::STAR, "*"),
         (TokenType::FROM, "from"),
         (TokenType::TABLE, "table"),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_scanner_join_order_group_keywords() {
+    assert_sql(
+      "ASC desc Cross full HAVING inner JOIN left ON outer RIGHT",
+      vec![
+        (TokenType::ASC, "ASC"),
+        (TokenType::DESC, "desc"),
+        (TokenType::CROSS, "Cross"),
+        (TokenType::FULL, "full"),
+        (TokenType::HAVING, "HAVING"),
+        (TokenType::INNER, "inner"),
+        (TokenType::JOIN, "JOIN"),
+        (TokenType::LEFT, "left"),
+        (TokenType::ON, "ON"),
+        (TokenType::OUTER, "outer"),
+        (TokenType::RIGHT, "RIGHT"),
+      ]
+    );
+
+    // NULLS, FIRST and LAST are not reserved.
+    assert_sql(
+      "nulls first last",
+      vec![
+        (TokenType::IDENTIFIER, "nulls"),
+        (TokenType::IDENTIFIER, "first"),
+        (TokenType::IDENTIFIER, "last"),
       ]
     );
   }
