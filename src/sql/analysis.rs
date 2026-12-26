@@ -11,6 +11,8 @@ use crate::sql::plan::{
   SortKey,
   can_cast,
   can_numeric_and_null_upcast,
+  is_internal_column,
+  join_output,
   promote_arithmetic_type,
 };
 use crate::sql::session::Session;
@@ -430,14 +432,6 @@ fn resolve_expression(
   trees::transform_up(expr, &ExpressionRule::ResolveIdentifiers(input))
 }
 
-// Returns true if the expression is a ColumnRef pointing to an internal pseudo-column.
-fn is_internal_column_ref(expr: &Expression) -> bool {
-  match expr {
-    Expression::ColumnRef(_, ref table_info, _, ref idx) => table_info.field_at(*idx).internal(),
-    _ => false,
-  }
-}
-
 // Resolves a function call whose arguments are already resolved. All functions are aggregates for
 // now. The argument types are checked later, when the types of the arguments are final.
 fn resolve_function(name: &str, args: &[Expression]) -> Res<Expression> {
@@ -504,7 +498,7 @@ fn resolve_expressions(
             matched = true;
             // Internal pseudo-columns (e.g. _rowid_) are excluded from star expansion.
             // They can still be selected explicitly by name.
-            if !is_internal_column_ref(input_expr) {
+            if !is_internal_column(input_expr) {
               resolved_expressions.push(input_expr.clone());
             }
           }
@@ -1036,8 +1030,24 @@ fn analysis_resolve_nodes(
       plan_aggregate(groups, &select, having.as_ref(), child).map(Some)
     },
     // These nodes are parsed but not analysed or executed yet.
-    LogicalPlan::UnresolvedJoin(_, _, _, _) => {
-      Err(Error::SQLAnalysisError("JOIN is not supported yet".to_string()))
+    LogicalPlan::UnresolvedJoin(join_type, ref condition, ref left, ref right) => {
+      // The condition sees the columns of both children, as the parents of the join will.
+      let input = join_output(*join_type, left.output()?, right.output()?)?;
+      let condition = match condition {
+        Some(condition) => {
+          let resolved = resolve_expression(condition, &input)?;
+          if resolved.contains_aggregate() {
+            return Err(
+              Error::SQLAnalysisError(
+                "Aggregate functions are not allowed in JOIN conditions".to_string()
+              )
+            );
+          }
+          Some(Rc::new(resolved))
+        },
+        None => None,
+      };
+      Ok(Some(LogicalPlan::Join(*join_type, condition, left.clone(), right.clone())))
     },
     LogicalPlan::UnresolvedLimit(ref limit, ref child) => {
       Ok(Some(LogicalPlan::Limit(*limit, child.clone())))
@@ -1147,6 +1157,25 @@ fn analysis_resolve_types(plan: &LogicalPlan) -> Res<Option<LogicalPlan>> {
       }
       if &resolved != expression.as_ref() {
         Ok(Some(LogicalPlan::Filter(Rc::new(resolved), child.clone())))
+      } else {
+        Ok(None)
+      }
+    },
+    LogicalPlan::Join(join_type, Some(ref condition), ref left, ref right) => {
+      let resolved = resolve_expression_type(condition.as_ref())?;
+      if resolved.data_type()? != Type::BOOL {
+        return Err(
+          Error::SQLAnalysisError(
+            format!("Join condition {} must be BOOL", trees::plan_output(&resolved))
+          )
+        );
+      }
+      if &resolved != condition.as_ref() {
+        Ok(
+          Some(
+            LogicalPlan::Join(*join_type, Some(Rc::new(resolved)), left.clone(), right.clone())
+          )
+        )
       } else {
         Ok(None)
       }
@@ -2444,16 +2473,306 @@ mod tests {
     assert!(matches!(child.as_ref(), LogicalPlan::LocalRelation(_)));
   }
 
+  // Returns the type, condition and children of the first Join in `sql`.
+  fn find_join(
+    sql: &str
+  ) -> (JoinType, Option<Expression>, Rc<LogicalPlan>, Rc<LogicalPlan>) {
+    fn find(
+      plan: &LogicalPlan
+    ) -> Option<(JoinType, Option<Expression>, Rc<LogicalPlan>, Rc<LogicalPlan>)> {
+      if let LogicalPlan::Join(join_type, condition, left, right) = plan {
+        let condition = condition.as_ref().map(|c| c.as_ref().clone());
+        return Some((*join_type, condition, left.clone(), right.clone()));
+      }
+      trees::TreeNode::children(plan).into_iter().find_map(find)
+    }
+    find(&analyse_sql(sql).unwrap()).expect("expected a Join node")
+  }
+
+  fn join_condition(sql: &str) -> Expression {
+    find_join(sql).1.expect("expected a join condition")
+  }
+
   #[test]
-  fn test_analyse_join_not_supported() {
+  fn test_analyse_join_plan_shape() {
+    // Project(Join(TableScan t, TableScan u)). The condition and the projection read the joined
+    // row by position: t(a, b, c) is 0..3 and u(a, c) is 3..5. `_rowid_` is not part of it.
+    match analyse_sql("select * from t join u on t.a = u.a").unwrap() {
+      LogicalPlan::Project(exprs, child) => {
+        assert_eq!(exprs.len(), 5);
+        match child.as_ref() {
+          LogicalPlan::Join(JoinType::Inner, Some(condition), left, right) => {
+            assert_eq!(
+              condition.as_ref(),
+              &equals(input_ref(0, "a", Type::INT, true), input_ref(3, "a", Type::INT, true))
+            );
+            assert!(matches!(left.as_ref(), LogicalPlan::TableScan(_, _, _)));
+            assert!(matches!(right.as_ref(), LogicalPlan::TableScan(_, _, _)));
+          },
+          other => panic!("expected Join, got {:?}", other),
+        }
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_join_types() {
+    let cases = [
+      ("select * from t join u on t.a = u.a", JoinType::Inner),
+      ("select * from t inner join u on t.a = u.a", JoinType::Inner),
+      ("select * from t left join u on t.a = u.a", JoinType::Left),
+      ("select * from t left outer join u on t.a = u.a", JoinType::Left),
+      ("select * from t right join u on t.a = u.a", JoinType::Right),
+      ("select * from t full outer join u on t.a = u.a", JoinType::Full),
+    ];
+    for (sql, expected) in cases {
+      let (join_type, condition, _, _) = find_join(sql);
+      assert_eq!(join_type, expected, "{}", sql);
+      assert!(condition.is_some(), "{}", sql);
+    }
+  }
+
+  #[test]
+  fn test_analyse_cross_join_has_no_condition() {
+    for sql in ["select * from t cross join u", "select * from t, u"] {
+      let (join_type, condition, _, _) = find_join(sql);
+      assert_eq!(join_type, JoinType::Cross, "{}", sql);
+      assert_eq!(condition, None, "{}", sql);
+    }
+  }
+
+  #[test]
+  fn test_analyse_join_output_columns() {
+    let sql = "select * from t join u on t.a = u.a";
+    assert_eq!(output_names(sql), vec!["a", "b", "c", "a", "c"]);
     assert_eq!(
-      analyse_sql_err("select * from t join u on t.a = u.a"),
-      Error::SQLAnalysisError("JOIN is not supported yet".to_string())
+      output_types(sql),
+      vec![Type::INT, Type::INT, Type::TEXT, Type::INT, Type::INT]
+    );
+  }
+
+  #[test]
+  fn test_analyse_join_star_of_one_side() {
+    assert_eq!(output_names("select t.* from t join u on t.a = u.a"), vec!["a", "b", "c"]);
+    assert_eq!(output_names("select u.* from t join u on t.a = u.a"), vec!["a", "c"]);
+    assert_eq!(
+      output_names("select u.*, t.b from t join u on t.a = u.a"),
+      vec!["a", "c", "b"]
     );
     assert_eq!(
-      analyse_sql_err("select * from t, u"),
-      Error::SQLAnalysisError("JOIN is not supported yet".to_string())
+      output_names("select x.* from t x join u y on x.a = y.a"),
+      vec!["a", "b", "c"]
     );
+    assert!(analysis_err_message("select v.* from t join u on t.a = u.a").contains("Unknown"));
+  }
+
+  #[test]
+  fn test_analyse_join_qualified_columns_by_position() {
+    let exprs = project_exprs("select u.c, t.b, u.a from t join u on t.a = u.a");
+    assert_eq!(
+      exprs,
+      vec![
+        input_ref(4, "c", Type::INT, true),
+        input_ref(1, "b", Type::INT, true),
+        input_ref(3, "a", Type::INT, true),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_analyse_join_unqualified_column_of_one_side() {
+    // `b` only exists in t and `c` is in both.
+    assert_eq!(
+      project_exprs("select b from t join u on t.a = u.a"),
+      vec![input_ref(1, "b", Type::INT, true)]
+    );
+  }
+
+  #[test]
+  fn test_analyse_join_ambiguous_column() {
+    let message = analysis_err_message("select a from t join u on t.a = u.a");
+    assert!(message.contains("Duplicate expressions found"), "{}", message);
+    let message = analysis_err_message("select * from t join u on a = 1");
+    assert!(message.contains("Duplicate expressions found"), "{}", message);
+    let message = analysis_err_message("select c from t join u on t.a = u.a");
+    assert!(message.contains("Duplicate expressions found"), "{}", message);
+    assert!(analyse_sql("select t.c, u.c from t join u on t.a = u.a").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_join_unknown_columns() {
+    for sql in [
+      "select * from t join u on t.zzz = u.a",
+      "select * from t join u on t.a = v.a",
+      "select x.a from t join u on t.a = u.a",
+      "select zzz from t join u on t.a = u.a",
+      // The tables that come later in the chain are not visible to a condition.
+      "select * from t join u on t.a = w.i join w on t.a = w.i",
+    ] {
+      let message = analysis_err_message(sql);
+      assert!(message.contains("Unknown expressions found"), "{}: {}", sql, message);
+    }
+  }
+
+  #[test]
+  fn test_analyse_join_condition_must_be_bool() {
+    for sql in [
+      "select * from t join u on t.a",
+      "select * from t join u on 'x'",
+      "select * from t join u on t.a + u.a",
+    ] {
+      let message = analysis_err_message(sql);
+      assert!(message.contains("Join condition"), "{}: {}", sql, message);
+      assert!(message.contains("must be BOOL"), "{}: {}", sql, message);
+    }
+    assert!(analyse_sql("select * from t join u on true").is_ok());
+    assert!(analyse_sql("select * from t join u on t.a > u.a and t.b is null").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_join_condition_rejects_aggregates() {
+    for sql in [
+      "select * from t join u on count(*) > 1",
+      "select * from t join u on sum(t.a) = u.a",
+    ] {
+      assert_eq!(
+        analyse_sql(sql).unwrap_err(),
+        Error::SQLAnalysisError("Aggregate functions are not allowed in JOIN conditions".into()),
+        "{}",
+        sql
+      );
+    }
+  }
+
+  #[test]
+  fn test_analyse_join_condition_types_are_resolved() {
+    // t.a is INT and w.l is BIGINT: the INT side is widened.
+    match join_condition("select * from t join w on t.a = w.l") {
+      Expression::Equals(left, right) => {
+        assert!(
+          matches!(left.as_ref(), Expression::Cast(_, tpe) if **tpe == Type::BIGINT),
+          "{:?}",
+          left
+        );
+        assert!(matches!(right.as_ref(), Expression::InputRef(5, _, _, _)), "{:?}", right);
+      },
+      other => panic!("expected Equals, got {:?}", other),
+    }
+    // Incomparable types are an error, as they are in WHERE.
+    assert!(analyse_sql("select * from t join w on t.a = w.s").is_err());
+  }
+
+  #[test]
+  fn test_analyse_join_chain_is_left_associative() {
+    // (t JOIN u) JOIN w: the second condition reads the columns of t, u and w by position.
+    let (join_type, condition, left, right) =
+      find_join("select * from t join u on t.a = u.a left join w on w.i = t.b");
+    assert_eq!(join_type, JoinType::Left);
+    assert_eq!(
+      condition,
+      Some(equals(input_ref(6, "i", Type::INT, true), input_ref(1, "b", Type::INT, true)))
+    );
+    assert!(matches!(left.as_ref(), LogicalPlan::Join(JoinType::Inner, Some(_), _, _)));
+    assert!(matches!(right.as_ref(), LogicalPlan::TableScan(_, _, _)));
+    assert_eq!(
+      output_names("select * from t join u on t.a = u.a left join w on w.i = t.b").len(),
+      11
+    );
+  }
+
+  #[test]
+  fn test_analyse_join_comma_and_where() {
+    // The WHERE clause is applied to the joined rows.
+    match analyse_sql("select t.a from t, u where t.a = u.a").unwrap() {
+      LogicalPlan::Project(_, child) => match child.as_ref() {
+        LogicalPlan::Filter(condition, grandchild) => {
+          assert_eq!(
+            condition.as_ref(),
+            &equals(input_ref(0, "a", Type::INT, true), input_ref(3, "a", Type::INT, true))
+          );
+          assert!(matches!(grandchild.as_ref(), LogicalPlan::Join(JoinType::Cross, None, _, _)));
+        },
+        other => panic!("expected Filter, got {:?}", other),
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_join_table_aliases() {
+    assert_eq!(
+      project_exprs("select x.a, y.b from t x join t y on x.a = y.a"),
+      vec![input_ref(0, "a", Type::INT, true), input_ref(4, "b", Type::INT, true)]
+    );
+    assert_eq!(
+      join_condition("select * from t as x join t as y on x.a = y.b"),
+      equals(input_ref(0, "a", Type::INT, true), input_ref(4, "b", Type::INT, true))
+    );
+    // The alias replaces the table name.
+    let message = analysis_err_message("select t.a from t x join u on x.a = u.a");
+    assert!(message.contains("Unknown expressions found"), "{}", message);
+  }
+
+  #[test]
+  fn test_analyse_join_table_with_itself_needs_aliases() {
+    let message = analysis_err_message("select t.a from t join t on true");
+    assert!(message.contains("Duplicate expressions found"), "{}", message);
+    let message = analysis_err_message("select * from t join t on t.a = t.a");
+    assert!(message.contains("Duplicate expressions found"), "{}", message);
+    assert!(analyse_sql("select * from t join t on true").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_join_subqueries() {
+    assert_eq!(
+      project_exprs("select s.a, u.c from (select a from t) s join u on s.a = u.a"),
+      vec![input_ref(0, "a", Type::INT, true), input_ref(2, "c", Type::INT, true)]
+    );
+    assert_eq!(
+      output_names("select * from (select a, b from t) p join (select c from u) q on p.a = q.c"),
+      vec!["a", "b", "c"]
+    );
+    // A join in a subquery.
+    assert_eq!(
+      output_names("select s.c from (select u.c from t join u on t.a = u.a) s"),
+      vec!["c"]
+    );
+    // A subquery without an alias is not ambiguous with the other side.
+    assert!(analyse_sql("select * from (select a from t) join u on true").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_join_hides_rowid() {
+    assert!(analyse_sql("select _rowid_ from t").is_ok());
+    let message = analysis_err_message("select _rowid_ from t join u on t.a = u.a");
+    assert!(message.contains("Unknown expressions found"), "{}", message);
+    let message = analysis_err_message("select t._rowid_ from t join u on t.a = u.a");
+    assert!(message.contains("Unknown expressions found"), "{}", message);
+  }
+
+  #[test]
+  fn test_analyse_join_with_group_by_and_order_by() {
+    let (groups, aggregates) =
+      aggregate_node("select u.c, count(*), max(t.b) from t join u on t.a = u.a group by u.c");
+    assert_eq!(groups, vec![input_ref(4, "c", Type::INT, true)]);
+    assert_eq!(aggregates.len(), 2);
+    let message = analysis_err_message(
+      "select c, count(*) from t join u on t.a = u.a group by u.c"
+    );
+    assert!(message.contains("Duplicate expressions found"), "{}", message);
+    let message = analysis_err_message(
+      "select t.a, count(*) from t join u on t.a = u.a group by u.c"
+    );
+    assert!(message.contains("must appear in the GROUP BY"), "{}", message);
+    assert!(analyse_sql("select t.a, u.c from t join u on t.a = u.a order by u.c").is_ok());
+    assert!(analyse_sql("select t.a from t join u on t.a = u.a order by u.c desc limit 2").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_join_explain_and_insert() {
+    assert!(analyse_sql("explain select * from t join u on t.a = u.a").is_ok());
+    assert!(analyse_sql("insert into t select u.a, u.c, 'x' from t join u on t.a = u.a").is_ok());
   }
 
   //=============================
@@ -2770,7 +3089,8 @@ mod tests {
     assert!(analyse_sql("select sum(t.a), count(t.b) from t").is_ok());
     assert!(analyse_sql("select sum(x.a) from t x").is_ok());
     assert!(analyse_sql("select sum(t.a) from t x").is_err());
-    assert!(analyse_sql("select max(u.c), min(t.c) from t, u").is_err()); // join is not supported
+    assert!(analyse_sql("select max(u.c), min(t.c) from t, u").is_ok());
+    assert!(analyse_sql("select max(c) from t, u").is_err()); // ambiguous
   }
 
   #[test]

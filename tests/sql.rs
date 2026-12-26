@@ -975,15 +975,6 @@ fn test_order_by_parse_error_still_reported() {
 }
 
 #[test]
-fn test_join_not_supported_yet() {
-  let mut db = setup();
-  query(&mut db, "CREATE TABLE t (a INT)");
-  query(&mut db, "CREATE TABLE u (a INT)");
-  query_err(&mut db, "SELECT * FROM t LEFT JOIN u ON t.a = u.a", "JOIN is not supported");
-  query_err(&mut db, "SELECT * FROM t, u", "JOIN is not supported");
-}
-
-#[test]
 fn test_order_by_parse_errors() {
   let mut db = setup();
   query(&mut db, "CREATE TABLE t (a INT)");
@@ -2164,3 +2155,565 @@ fn test_aggregate_explain() {
   assert!(text.contains("SeqScan(default.g)"), "{}", text);
 }
 
+
+//======
+// JOIN
+//======
+
+// Employees and departments. Some employees have no department and some departments no
+// employees; the department of `dee` and the id of `ghost` are NULL, which never match.
+fn setup_joins() -> Database {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE emp (id INT, name TEXT, dept INT)");
+  query(&mut db, "CREATE TABLE dept (id INT, title TEXT)");
+  query(&mut db, "CREATE TABLE proj (dept INT, pname TEXT)");
+  query_txn_commit(&mut db, &[
+    "INSERT INTO emp VALUES (1, 'ann', 10)",
+    "INSERT INTO emp VALUES (2, 'bob', 10)",
+    "INSERT INTO emp VALUES (3, 'cid', 20)",
+    "INSERT INTO emp VALUES (4, 'dee', NULL)",
+    "INSERT INTO emp VALUES (5, 'eve', 30)",
+    "INSERT INTO dept VALUES (10, 'eng')",
+    "INSERT INTO dept VALUES (20, 'ops')",
+    "INSERT INTO dept VALUES (40, 'hr')",
+    "INSERT INTO dept VALUES (NULL, 'ghost')",
+    "INSERT INTO proj VALUES (10, 'alpha')",
+    "INSERT INTO proj VALUES (10, 'beta')",
+    "INSERT INTO proj VALUES (20, 'gamma')",
+  ]);
+  db
+}
+
+#[test]
+fn test_join_inner() {
+  let mut db = setup_joins();
+  for sql in [
+    "SELECT e.name, d.title FROM emp e JOIN dept d ON e.dept = d.id ORDER BY 1",
+    "SELECT e.name, d.title FROM emp e INNER JOIN dept d ON e.dept = d.id ORDER BY 1",
+    "SELECT name, title FROM emp JOIN dept ON dept = dept.id ORDER BY 1",
+  ] {
+    let rows = query(&mut db, sql);
+    assert_rows(&rows, &[
+      &[Val::Text("ann"), Val::Text("eng")],
+      &[Val::Text("bob"), Val::Text("eng")],
+      &[Val::Text("cid"), Val::Text("ops")],
+    ]);
+  }
+}
+
+#[test]
+fn test_join_left_keeps_unmatched_left_rows() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e LEFT JOIN dept d ON e.dept = d.id ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Text("cid"), Val::Text("ops")],
+    &[Val::Text("dee"), Val::Null],
+    &[Val::Text("eve"), Val::Null],
+  ]);
+  let rows = query(
+    &mut db,
+    "SELECT e.name FROM emp e LEFT OUTER JOIN dept d ON e.dept = d.id ORDER BY 1"
+  );
+  assert_eq!(rows.len(), 5);
+}
+
+#[test]
+fn test_join_right_keeps_unmatched_right_rows() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e RIGHT JOIN dept d ON e.dept = d.id ORDER BY 2, 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Null, Val::Text("ghost")],
+    &[Val::Null, Val::Text("hr")],
+    &[Val::Text("cid"), Val::Text("ops")],
+  ]);
+}
+
+#[test]
+fn test_join_full_keeps_unmatched_rows_of_both_sides() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e FULL OUTER JOIN dept d ON e.dept = d.id ORDER BY 1, 2"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Text("cid"), Val::Text("ops")],
+    &[Val::Text("dee"), Val::Null],
+    &[Val::Text("eve"), Val::Null],
+    &[Val::Null, Val::Text("ghost")],
+    &[Val::Null, Val::Text("hr")],
+  ]);
+}
+
+#[test]
+fn test_join_cross_and_comma() {
+  let mut db = setup_joins();
+  for sql in [
+    "SELECT count(*) FROM emp CROSS JOIN dept",
+    "SELECT count(*) FROM emp, dept",
+    "SELECT count(*) FROM emp JOIN dept ON true",
+  ] {
+    assert_rows(&query(&mut db, sql), &[&[Val::BigInt(20)]]);
+  }
+  let rows = query(&mut db, "SELECT e.id, d.title FROM emp e, dept d WHERE e.id = 1 ORDER BY 2");
+  assert_rows(&rows, &[
+    &[Val::Int(1), Val::Text("eng")],
+    &[Val::Int(1), Val::Text("ghost")],
+    &[Val::Int(1), Val::Text("hr")],
+    &[Val::Int(1), Val::Text("ops")],
+  ]);
+}
+
+#[test]
+fn test_join_comma_with_where_is_an_inner_join() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e, dept d WHERE e.dept = d.id ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Text("cid"), Val::Text("ops")],
+  ]);
+}
+
+#[test]
+fn test_join_null_keys_never_match() {
+  let mut db = setup_joins();
+  // dee.dept and ghost.id are NULL: NULL = NULL is not true.
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM emp e JOIN dept d ON e.dept = d.id"),
+    &[&[Val::BigInt(3)]]
+  );
+  // A condition that is NULL for a pair does not match it either.
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM emp e JOIN dept d ON e.dept = NULL"),
+    &[&[Val::BigInt(0)]]
+  );
+  // IS NOT DISTINCT FROM is not supported, but IS NULL can match NULL keys explicitly.
+  assert_rows(
+    &query(
+      &mut db,
+      "SELECT e.name, d.title FROM emp e JOIN dept d ON e.dept IS NULL AND d.id IS NULL"
+    ),
+    &[&[Val::Text("dee"), Val::Text("ghost")]]
+  );
+}
+
+#[test]
+fn test_join_condition_is_not_only_an_equality() {
+  let mut db = setup_joins();
+  // id * 10 = dept id: 1 -> 10, 2 -> 20, 4 -> 40.
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e JOIN dept d ON e.id * 10 = d.id ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("ops")],
+    &[Val::Text("dee"), Val::Text("hr")],
+  ]);
+  let rows = query(
+    &mut db,
+    "SELECT count(*) FROM emp e JOIN dept d ON e.dept < d.id AND d.title <> 'hr'"
+  );
+  // 10 < 20 for ann and bob, nothing is below 10, 20 < 20 is false.
+  assert_rows(&rows, &[&[Val::BigInt(2)]]);
+}
+
+#[test]
+fn test_join_on_versus_where_for_outer_joins() {
+  let mut db = setup_joins();
+  // A condition in ON only decides what matches: every employee stays.
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e LEFT JOIN dept d \
+      ON e.dept = d.id AND d.title = 'eng' ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Text("cid"), Val::Null],
+    &[Val::Text("dee"), Val::Null],
+    &[Val::Text("eve"), Val::Null],
+  ]);
+  // The same condition in WHERE removes the NULL-extended rows.
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e LEFT JOIN dept d ON e.dept = d.id \
+      WHERE d.title = 'eng' ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+  ]);
+}
+
+#[test]
+fn test_join_anti_join_with_is_null() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name FROM emp e LEFT JOIN dept d ON e.dept = d.id WHERE d.id IS NULL ORDER BY 1"
+  );
+  assert_rows(&rows, &[&[Val::Text("dee")], &[Val::Text("eve")]]);
+}
+
+#[test]
+fn test_join_three_tables() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name, p.pname FROM emp e JOIN dept d ON e.dept = d.id \
+      JOIN proj p ON p.dept = d.id ORDER BY 1, 2"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("alpha")],
+    &[Val::Text("ann"), Val::Text("beta")],
+    &[Val::Text("bob"), Val::Text("alpha")],
+    &[Val::Text("bob"), Val::Text("beta")],
+    &[Val::Text("cid"), Val::Text("gamma")],
+  ]);
+  // A later condition can use the first table, and joins can mix types.
+  let rows = query(
+    &mut db,
+    "SELECT d.title, p.pname FROM dept d LEFT JOIN emp e ON e.dept = d.id \
+      LEFT JOIN proj p ON p.dept = e.dept AND e.id = 3 ORDER BY 1, 2"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("eng"), Val::Null],
+    &[Val::Text("eng"), Val::Null],
+    &[Val::Text("ghost"), Val::Null],
+    &[Val::Text("hr"), Val::Null],
+    &[Val::Text("ops"), Val::Text("gamma")],
+  ]);
+}
+
+#[test]
+fn test_join_table_with_itself() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT a.name, b.name FROM emp a JOIN emp b ON a.dept = b.dept AND a.id < b.id"
+  );
+  assert_rows(&rows, &[&[Val::Text("ann"), Val::Text("bob")]]);
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM emp a CROSS JOIN emp b"),
+    &[&[Val::BigInt(25)]]
+  );
+  query_err(&mut db, "SELECT * FROM emp JOIN emp ON emp.id = emp.id", "Duplicate expressions");
+}
+
+#[test]
+fn test_join_star_expands_both_sides_in_order() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT * FROM emp e JOIN dept d ON e.dept = d.id WHERE e.id = 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Int(1), Val::Text("ann"), Val::Int(10), Val::Int(10), Val::Text("eng")],
+  ]);
+  let rows = query(&mut db, "SELECT d.* FROM emp e JOIN dept d ON e.dept = d.id WHERE e.id = 3");
+  assert_rows(&rows, &[&[Val::Int(20), Val::Text("ops")]]);
+  let rows = query(
+    &mut db,
+    "SELECT d.*, e.name FROM emp e JOIN dept d ON e.dept = d.id WHERE e.id = 3"
+  );
+  assert_rows(&rows, &[&[Val::Int(20), Val::Text("ops"), Val::Text("cid")]]);
+}
+
+#[test]
+fn test_join_star_of_outer_join_has_nulls_on_the_missing_side() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT * FROM emp e LEFT JOIN dept d ON e.dept = d.id WHERE e.id = 4"
+  );
+  assert_rows(&rows, &[
+    &[Val::Int(4), Val::Text("dee"), Val::Null, Val::Null, Val::Null],
+  ]);
+  let rows = query(
+    &mut db,
+    "SELECT * FROM emp e RIGHT JOIN dept d ON e.dept = d.id WHERE d.title = 'hr'"
+  );
+  assert_rows(&rows, &[
+    &[Val::Null, Val::Null, Val::Null, Val::Int(40), Val::Text("hr")],
+  ]);
+}
+
+#[test]
+fn test_join_result_column_names() {
+  let mut db = setup_joins();
+  let rows = query(&mut db, "SELECT e.id, d.id, e.name AS n FROM emp e JOIN dept d ON true");
+  assert_eq!(rows[0].num_fields(), 3);
+  // The names come from the schema of the result.
+  let plan = query(
+    &mut db,
+    "EXPLAIN SELECT e.id, d.id, e.name AS n FROM emp e JOIN dept d ON true"
+  );
+  let text: Vec<&str> = plan.iter().map(|r| r.get_str(0)).collect();
+  assert!(text.join("\n").contains("NestedLoopJoin(Inner"), "{:?}", text);
+}
+
+#[test]
+fn test_join_subqueries() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT s.name, d.title FROM (SELECT name, dept FROM emp WHERE id < 4) s \
+      JOIN dept d ON s.dept = d.id ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Text("cid"), Val::Text("ops")],
+  ]);
+  // Both sides are subqueries, one of them an aggregate.
+  let rows = query(
+    &mut db,
+    "SELECT d.title, c.n FROM dept d JOIN \
+      (SELECT dept, count(*) AS n FROM emp GROUP BY dept) c ON c.dept = d.id ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("eng"), Val::BigInt(2)],
+    &[Val::Text("ops"), Val::BigInt(1)],
+  ]);
+  // A join inside a subquery.
+  let rows = query(
+    &mut db,
+    "SELECT s.title FROM (SELECT d.title FROM emp e JOIN dept d ON e.dept = d.id) s \
+      ORDER BY 1"
+  );
+  assert_rows(&rows, &[&[Val::Text("eng")], &[Val::Text("eng")], &[Val::Text("ops")]]);
+}
+
+#[test]
+fn test_join_with_group_by_and_aggregates() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT d.title, count(*) FROM emp e JOIN dept d ON e.dept = d.id GROUP BY d.title ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("eng"), Val::BigInt(2)],
+    &[Val::Text("ops"), Val::BigInt(1)],
+  ]);
+  // COUNT of a column of the nullable side ignores the NULL-extended rows, COUNT(*) does not.
+  let rows = query(
+    &mut db,
+    "SELECT d.title, count(*), count(e.id) FROM dept d LEFT JOIN emp e ON e.dept = d.id \
+      GROUP BY d.title ORDER BY 1"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("eng"), Val::BigInt(2), Val::BigInt(2)],
+    &[Val::Text("ghost"), Val::BigInt(1), Val::BigInt(0)],
+    &[Val::Text("hr"), Val::BigInt(1), Val::BigInt(0)],
+    &[Val::Text("ops"), Val::BigInt(1), Val::BigInt(1)],
+  ]);
+  let rows = query(
+    &mut db,
+    "SELECT d.title FROM emp e JOIN dept d ON e.dept = d.id \
+      GROUP BY d.title HAVING count(*) > 1"
+  );
+  assert_rows(&rows, &[&[Val::Text("eng")]]);
+  // An aggregate over a join without GROUP BY.
+  let rows = query(&mut db, "SELECT count(*), max(e.id), sum(d.id) FROM emp e JOIN dept d ON true");
+  assert_rows(&rows, &[&[Val::BigInt(20), Val::Int(5), Val::BigInt(350)]]);
+}
+
+#[test]
+fn test_join_with_order_by_and_limit() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT e.name, d.title FROM emp e JOIN dept d ON e.dept = d.id \
+      ORDER BY e.name DESC LIMIT 2"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("cid"), Val::Text("ops")],
+    &[Val::Text("bob"), Val::Text("eng")],
+  ]);
+  assert_eq!(query(&mut db, "SELECT * FROM emp, dept LIMIT 3").len(), 3);
+}
+
+#[test]
+fn test_join_with_an_empty_side() {
+  let mut db = setup_joins();
+  query(&mut db, "CREATE TABLE nothing (id INT)");
+  assert_rows(&query(&mut db, "SELECT * FROM emp JOIN nothing ON emp.id = nothing.id"), &[]);
+  assert_rows(&query(&mut db, "SELECT * FROM nothing JOIN emp ON emp.id = nothing.id"), &[]);
+  assert_rows(&query(&mut db, "SELECT * FROM emp, nothing"), &[]);
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM emp e LEFT JOIN nothing n ON e.id = n.id"),
+    &[&[Val::BigInt(5)]]
+  );
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM nothing n RIGHT JOIN emp e ON e.id = n.id"),
+    &[&[Val::BigInt(5)]]
+  );
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM emp e FULL JOIN nothing n ON e.id = n.id"),
+    &[&[Val::BigInt(5)]]
+  );
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM nothing a FULL JOIN nothing b ON a.id = b.id"),
+    &[&[Val::BigInt(0)]]
+  );
+}
+
+#[test]
+fn test_join_carries_every_column_type() {
+  let mut db = setup_all_types();
+  let rows = query(
+    &mut db,
+    "SELECT a.bo, a.i, a.l, a.f, a.d, a.s, b.bo, b.i, b.l, b.f, b.d, b.s \
+      FROM m a JOIN m b ON a.i = b.i WHERE a.i = 2"
+  );
+  assert_rows(&rows, &[&[
+    Val::Bool(false), Val::Int(2), Val::BigInt(20), Val::Float(2.5), Val::Double(2.5),
+    Val::Text("B"),
+    Val::Bool(false), Val::Int(2), Val::BigInt(20), Val::Float(2.5), Val::Double(2.5),
+    Val::Text("B"),
+  ]]);
+  // NULLs of every type are carried too.
+  let rows = query(
+    &mut db,
+    "SELECT a.bo, a.l, a.f, a.d, a.s FROM m a JOIN m b ON a.i = b.i WHERE a.i = 3"
+  );
+  assert_rows(&rows, &[&[Val::Bool(true), Val::Null, Val::Null, Val::Null, Val::Null]]);
+  // Join on a column of every type.
+  for column in ["bo", "i", "l", "f", "d", "s"] {
+    let sql = format!(
+      "SELECT count(*) FROM m a JOIN m b ON a.{} = b.{}", column, column
+    );
+    let count = query(&mut db, &sql)[0].get_i64(0);
+    // Every row matches itself unless its value is NULL, and rows of equal values match too.
+    let expected = match column {
+      "bo" => 5, // true: 2 x 2, false: 1
+      _ => 3,
+    };
+    assert_eq!(count, expected, "{}", column);
+  }
+}
+
+#[test]
+fn test_join_condition_type_promotion() {
+  let mut db = setup_all_types();
+  // INT = BIGINT and INT = DOUBLE compare after widening.
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM m a JOIN m b ON a.i * 10 = b.l"),
+    &[&[Val::BigInt(2)]]
+  );
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM m a JOIN m b ON a.i + 0.5 = b.d"),
+    &[&[Val::BigInt(2)]]
+  );
+}
+
+#[test]
+fn test_join_of_literal_relations() {
+  let mut db = setup();
+  let rows = query(
+    &mut db,
+    "SELECT a.x, b.y FROM (SELECT 1 AS x) a JOIN (SELECT 'z' AS y) b ON a.x = 1"
+  );
+  assert_rows(&rows, &[&[Val::Int(1), Val::Text("z")]]);
+  let rows = query(
+    &mut db,
+    "SELECT a.x, b.y FROM (SELECT 1 AS x) a FULL JOIN (SELECT 2 AS y) b ON a.x = b.y ORDER BY 1"
+  );
+  assert_rows(&rows, &[&[Val::Int(1), Val::Null], &[Val::Null, Val::Int(2)]]);
+}
+
+#[test]
+fn test_join_with_nulls_of_type_null() {
+  let mut db = setup();
+  let rows = query(
+    &mut db,
+    "SELECT a.x, b.y FROM (SELECT NULL AS x) a CROSS JOIN (SELECT 1 AS y) b"
+  );
+  assert_rows(&rows, &[&[Val::Null, Val::Int(1)]]);
+}
+
+#[test]
+fn test_join_insert_select() {
+  let mut db = setup_joins();
+  query(&mut db, "CREATE TABLE pairs (name TEXT, title TEXT)");
+  let rows = query(
+    &mut db,
+    "INSERT INTO pairs SELECT e.name, d.title FROM emp e JOIN dept d ON e.dept = d.id"
+  );
+  assert_rows(&rows, &[&[Val::BigInt(3)]]);
+  let rows = query(&mut db, "SELECT name, title FROM pairs ORDER BY 1");
+  assert_rows(&rows, &[
+    &[Val::Text("ann"), Val::Text("eng")],
+    &[Val::Text("bob"), Val::Text("eng")],
+    &[Val::Text("cid"), Val::Text("ops")],
+  ]);
+}
+
+#[test]
+fn test_join_sees_changes_of_its_transaction() {
+  let mut db = setup_joins();
+  let rows = query_txn_commit(&mut db, &[
+    "INSERT INTO dept VALUES (30, 'sales')",
+    "SELECT e.name, d.title FROM emp e JOIN dept d ON e.dept = d.id WHERE e.id = 5",
+  ]);
+  assert_rows(&rows, &[&[Val::Text("eve"), Val::Text("sales")]]);
+  query_txn_rollback(&mut db, &["DELETE FROM dept WHERE id = 10"]);
+  assert_rows(
+    &query(&mut db, "SELECT count(*) FROM emp e JOIN dept d ON e.dept = d.id"),
+    &[&[Val::BigInt(4)]]
+  );
+}
+
+#[test]
+fn test_join_errors() {
+  let mut db = setup_joins();
+  for (sql, message) in [
+    ("SELECT id FROM emp e JOIN dept d ON e.dept = d.id", "Duplicate expressions found"),
+    ("SELECT * FROM emp e JOIN dept d ON id = 1", "Duplicate expressions found"),
+    ("SELECT * FROM emp e JOIN dept d ON e.dept = d.zzz", "Unknown expressions found"),
+    ("SELECT * FROM emp e JOIN dept d ON e.dept = x.id", "Unknown expressions found"),
+    ("SELECT emp.id FROM emp e JOIN dept d ON e.dept = d.id", "Unknown expressions found"),
+    ("SELECT _rowid_ FROM emp e JOIN dept d ON e.dept = d.id", "Unknown expressions found"),
+    ("SELECT * FROM emp e JOIN dept d ON e.dept", "must be BOOL"),
+    ("SELECT * FROM emp e JOIN dept d ON e.name = d.id", "TEXT"),
+    ("SELECT * FROM emp e JOIN dept d ON count(*) > 1", "not allowed in JOIN conditions"),
+    ("SELECT * FROM emp e JOIN nope n ON true", "does not exist"),
+    ("SELECT * FROM emp e JOIN dept d", "Expected ON"),
+    ("SELECT * FROM emp e CROSS JOIN dept d ON true", "Unexpected token 'ON'"),
+    ("SELECT * FROM emp e JOIN dept d ON NULL", "must be BOOL"),
+    ("SELECT e.id, count(*) FROM emp e JOIN dept d ON true", "must appear in the GROUP BY"),
+    ("SELECT * FROM emp e JOIN dept d ON e.dept = d.id JOIN proj p ON p.dept = z.id", "Unknown"),
+  ] {
+    query_err(&mut db, sql, message);
+  }
+}
+
+#[test]
+fn test_join_explain() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "EXPLAIN SELECT e.name FROM emp e LEFT JOIN dept d ON e.dept = d.id"
+  );
+  let text: Vec<&str> = rows.iter().map(|r| r.get_str(0)).collect();
+  let text = text.join("\n");
+  assert!(text.contains("NestedLoopJoin(Left, "), "{}", text);
+  assert!(text.contains("SeqScan(default.emp)"), "{}", text);
+  assert!(text.contains("SeqScan(default.dept)"), "{}", text);
+}

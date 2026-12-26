@@ -916,6 +916,56 @@ fn output_refs(
   Ok(output)
 }
 
+// Returns whether the columns of the (left, right) side of a join can be NULL because of the join:
+// the side that does not preserve its rows is padded with NULLs by an outer join.
+pub fn join_nullability(join_type: JoinType) -> (bool, bool) {
+  match join_type {
+    JoinType::Inner | JoinType::Cross => (false, false),
+    JoinType::Left => (false, true),
+    JoinType::Right => (true, false),
+    JoinType::Full => (true, true),
+  }
+}
+
+// Returns the output of a join of two children with the given outputs. A column is referenced by
+// its position in the joined row, the left columns first, and keeps the qualifier it has in its
+// own side. Internal columns such as `_rowid_` are not part of a joined row.
+pub fn join_output(
+  join_type: JoinType,
+  left: Vec<(Rc<ExpressionContext>, Expression)>,
+  right: Vec<(Rc<ExpressionContext>, Expression)>,
+) -> Res<Vec<(Rc<ExpressionContext>, Expression)>> {
+  let (left_nullable, right_nullable) = join_nullability(join_type);
+  let mut output = Vec::with_capacity(left.len() + right.len());
+  for (columns, nullable) in [(left, left_nullable), (right, right_nullable)] {
+    for (ctx, expr) in columns {
+      if is_internal_column(&expr) {
+        continue;
+      }
+      output.push((
+        ctx,
+        Expression::InputRef(
+          output.len(),
+          Rc::new(expr.name().to_string()),
+          Rc::new(expr.data_type()?),
+          expr.nullable()? || nullable,
+        )
+      ));
+    }
+  }
+  Ok(output)
+}
+
+// Returns true if the expression is a reference to an internal pseudo-column such as `_rowid_`.
+// Star expansion skips these columns, and a join leaves them out of its output: the schema of
+// a physical child has only the user columns, which the joined row is made of.
+pub fn is_internal_column(expr: &Expression) -> bool {
+  match expr {
+    Expression::ColumnRef(_, ref table_info, _, ref idx) => table_info.field_at(*idx).internal(),
+    _ => false,
+  }
+}
+
 // Returns the output of a local relation. Names and types come from the first row, analysis makes
 // the types of all rows agree. A column is nullable if the value in any row is nullable.
 fn local_relation_output_refs(
@@ -970,6 +1020,14 @@ pub enum LogicalPlan {
     Rc<RelationInfo> /* table info */,
     Rc<Vec<usize>> /* insert order of fields' positions, guaranteed to be non-empty and valid */,
     Rc<LogicalPlan> /* query */,
+  ),
+  // Joins the rows of two children. The output is the columns of the left child followed by the
+  // columns of the right child. The condition is resolved against that output, None for CROSS.
+  Join(
+    JoinType /* join type */,
+    Option<Rc<Expression>> /* join condition */,
+    Rc<LogicalPlan> /* left child */,
+    Rc<LogicalPlan> /* right child */,
   ),
   Limit(usize /* limit */, Rc<LogicalPlan> /* child */),
   LocalRelation(Rc<Vec<Vec<Expression>>> /* expressions */),
@@ -1056,6 +1114,9 @@ impl LogicalPlan {
       LogicalPlan::Explain(_, _, _) => Ok(Vec::new()),
       LogicalPlan::Filter(_, ref child) => child.output(),
       LogicalPlan::InsertInto(_, _, _, _) => Ok(Vec::new()),
+      LogicalPlan::Join(join_type, _, ref left, ref right) => {
+        join_output(*join_type, left.output()?, right.output()?)
+      },
       LogicalPlan::Limit(_, ref child) => child.output(),
       LogicalPlan::LocalRelation(ref expressions) => local_relation_output_refs(expressions),
       LogicalPlan::Project(ref expressions, _) => output_refs(expressions),
@@ -1183,6 +1244,14 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::InsertInto(ref schema_info, ref table_info, _, _) => {
         write!(f, "InsertInto({}.{})", schema_info.schema_name(), table_info.relation_name())
       },
+      LogicalPlan::Join(join_type, ref condition, _, _) => {
+        write!(f, "Join({}", join_type)?;
+        if let Some(condition) = condition {
+          write!(f, ", ")?;
+          condition.display(f)?;
+        }
+        write!(f, ")")
+      },
       LogicalPlan::Limit(ref limit, _) => write!(f, "Limit({})", limit),
       LogicalPlan::LocalRelation(ref expressions) => {
         write!(f, "LocalRelation({} rows)", expressions.len())
@@ -1252,6 +1321,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::Explain(_, _, ref child) => vec![child],
       LogicalPlan::Filter(_, ref child) => vec![child],
       LogicalPlan::InsertInto(_, _, _, ref query) => vec![query],
+      LogicalPlan::Join(_, _, ref left, ref right) => vec![left, right],
       LogicalPlan::Limit(_, ref child) => vec![child],
       LogicalPlan::LocalRelation(_) => Vec::new(),
       LogicalPlan::Project(_, ref child) => vec![child],
@@ -1319,6 +1389,10 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
           cols.clone(),
           Rc::new(child)
         )
+      },
+      LogicalPlan::Join(join_type, ref condition, _, _) => {
+        let (left, right) = get_binary!("Join", children);
+        LogicalPlan::Join(*join_type, condition.clone(), Rc::new(left), Rc::new(right))
       },
       LogicalPlan::Limit(limit, _) => {
         let child = get_unary!("Limit", children);
@@ -1460,6 +1534,14 @@ pub enum PhysicalPlan {
     Rc<Vec<usize>> /* col_positions */,
     Rc<PhysicalPlan> /* query */,
   ),
+  // See LogicalPlan::Join. Compares every left row with every right row, the right child is read
+  // into memory. Other join algorithms are separate nodes.
+  NestedLoopJoin(
+    JoinType /* join type */,
+    Option<Rc<Expression>> /* join condition */,
+    Rc<PhysicalPlan> /* left child */,
+    Rc<PhysicalPlan> /* right child */,
+  ),
   Limit(usize /* limit */, Rc<PhysicalPlan> /* child */),
   LocalRelation(Rc<Vec<Vec<Expression>>> /* expressions */),
   Project(Rc<Vec<Expression>> /* expressions */, Rc<PhysicalPlan> /* child */),
@@ -1490,6 +1572,22 @@ impl PhysicalPlan {
         Field::new("plan".to_string(), Type::TEXT, false),
       ])),
       PhysicalPlan::Filter(_, ref child) => child.schema(),
+      PhysicalPlan::NestedLoopJoin(join_type, _, ref left, ref right) => {
+        let (left_nullable, right_nullable) = join_nullability(*join_type);
+        let mut fields = Vec::new();
+        for (child, nullable) in [(left, left_nullable), (right, right_nullable)] {
+          for field in child.schema()?.get() {
+            fields.push(
+              Field::new(
+                field.name().to_string(),
+                field.data_type().clone(),
+                field.nullable() || nullable
+              )
+            );
+          }
+        }
+        Ok(Fields::new(fields))
+      },
       PhysicalPlan::Limit(_, ref child) => child.schema(),
       PhysicalPlan::LocalRelation(ref expressions) => {
         if expressions.is_empty() {
@@ -1549,6 +1647,14 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
       PhysicalPlan::InsertInto(ref schema_info, ref table_info, _, _) => {
         write!(f, "InsertInto({}.{})", schema_info.schema_name(), table_info.relation_name())
       },
+      PhysicalPlan::NestedLoopJoin(join_type, ref condition, _, _) => {
+        write!(f, "NestedLoopJoin({}", join_type)?;
+        if let Some(condition) = condition {
+          write!(f, ", ")?;
+          condition.display(f)?;
+        }
+        write!(f, ")")
+      },
       PhysicalPlan::Limit(ref limit, _) => write!(f, "Limit({})", limit),
       PhysicalPlan::LocalRelation(ref expressions) => {
         write!(f, "LocalRelation({} rows)", expressions.len())
@@ -1591,6 +1697,7 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
       PhysicalPlan::Explain(_, _, _, ref child) => vec![child],
       PhysicalPlan::Filter(_, ref child) => vec![child],
       PhysicalPlan::InsertInto(_, _, _, ref query) => vec![query],
+      PhysicalPlan::NestedLoopJoin(_, _, ref left, ref right) => vec![left, right],
       PhysicalPlan::Limit(_, ref child) => vec![child],
       PhysicalPlan::LocalRelation(_) => Vec::new(),
       PhysicalPlan::Project(_, ref child) => vec![child],
@@ -1643,6 +1750,10 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
           cols.clone(),
           Rc::new(child)
         )
+      },
+      PhysicalPlan::NestedLoopJoin(join_type, ref condition, _, _) => {
+        let (left, right) = get_binary!("Join", children);
+        PhysicalPlan::NestedLoopJoin(*join_type, condition.clone(), Rc::new(left), Rc::new(right))
       },
       PhysicalPlan::Limit(limit, _) => {
         let child = get_unary!("Limit", children);
@@ -1870,6 +1981,15 @@ pub mod dsl {
       Rc::new(left),
       Rc::new(right)
     )
+  }
+
+  pub fn join_node(
+    join_type: JoinType,
+    condition: Option<Expression>,
+    left: LogicalPlan,
+    right: LogicalPlan
+  ) -> LogicalPlan {
+    LogicalPlan::Join(join_type, condition.map(Rc::new), Rc::new(left), Rc::new(right))
   }
 
   pub fn sort(keys: Vec<SortKey>, child: LogicalPlan) -> LogicalPlan {
@@ -2959,6 +3079,167 @@ pub mod tests {
     );
     assert_eq!(TreeNode::children(&plan).len(), 1);
     assert!(trees::plan_output(&plan).starts_with("Aggregate(groups: [k:#0:INT]"));
+  }
+
+  fn values(row: Vec<Expression>) -> LogicalPlan {
+    LogicalPlan::LocalRelation(Rc::new(vec![row]))
+  }
+
+  // Describes the output of a node as (position, type, nullable).
+  fn describe_output(plan: &LogicalPlan) -> Vec<(usize, Type, bool)> {
+    plan.output().unwrap().iter().map(|(_, e)| match e {
+      Expression::InputRef(i, _, tpe, nullable) => (*i, tpe.as_ref().clone(), *nullable),
+      other => panic!("expected InputRef, got {:?}", other),
+    }).collect()
+  }
+
+  #[test]
+  fn test_plan_join_output_is_left_then_right() {
+    let plan = join_node(
+      JoinType::Inner,
+      None,
+      values(vec![int(1), string("x")]),
+      values(vec![boolean(true)])
+    );
+    assert_eq!(
+      describe_output(&plan),
+      vec![(0, Type::INT, false), (1, Type::TEXT, false), (2, Type::BOOL, false)]
+    );
+  }
+
+  #[test]
+  fn test_plan_join_output_nullability_by_join_type() {
+    // (join type, left columns nullable, right columns nullable)
+    let cases = [
+      (JoinType::Inner, false, false),
+      (JoinType::Cross, false, false),
+      (JoinType::Left, false, true),
+      (JoinType::Right, true, false),
+      (JoinType::Full, true, true),
+    ];
+    for (join_type, left_nullable, right_nullable) in cases {
+      let plan = join_node(join_type, None, values(vec![int(1)]), values(vec![int(2)]));
+      assert_eq!(
+        describe_output(&plan),
+        vec![(0, Type::INT, left_nullable), (1, Type::INT, right_nullable)],
+        "{}",
+        join_type
+      );
+    }
+  }
+
+  #[test]
+  fn test_plan_join_output_keeps_nullable_columns_nullable() {
+    let plan = join_node(
+      JoinType::Inner,
+      None,
+      values(vec![null()]),
+      LogicalPlan::Subquery(Rc::new("s".to_string()), Rc::new(values(vec![int(1)])))
+    );
+    assert_eq!(describe_output(&plan), vec![(0, Type::NULL, true), (1, Type::INT, false)]);
+  }
+
+  #[test]
+  fn test_plan_join_output_keeps_qualifiers() {
+    let plan = join_node(
+      JoinType::Inner,
+      None,
+      LogicalPlan::Subquery(Rc::new("l".to_string()), Rc::new(values(vec![int(1)]))),
+      LogicalPlan::Subquery(Rc::new("r".to_string()), Rc::new(values(vec![int(2)])))
+    );
+    let output = plan.output().unwrap();
+    assert!(output[0].0.matches_suffix(&["l".to_string()]));
+    assert!(!output[0].0.matches_suffix(&["r".to_string()]));
+    assert!(output[1].0.matches_suffix(&["r".to_string()]));
+    assert!(!output[1].0.matches_suffix(&["l".to_string()]));
+  }
+
+  #[test]
+  fn test_plan_join_nested_output_is_positional() {
+    let inner = join_node(
+      JoinType::Left,
+      None,
+      values(vec![int(1)]),
+      values(vec![int(2), int(3)])
+    );
+    let plan = join_node(JoinType::Right, None, inner, values(vec![int(4)]));
+    assert_eq!(
+      describe_output(&plan),
+      vec![
+        (0, Type::INT, true),
+        (1, Type::INT, true),
+        (2, Type::INT, true),
+        (3, Type::INT, false),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_plan_join_display_children_and_copy() {
+    let condition = equals(input_ref(0, "a", Type::INT, true), input_ref(1, "b", Type::INT, true));
+    let plan = join_node(
+      JoinType::Left,
+      Some(condition.clone()),
+      values(vec![int(1)]),
+      values(vec![int(2)])
+    );
+    assert_eq!(trees::plan_output(&plan), "Join(Left, (a:#0:INT) = (b:#1:INT))");
+    assert_eq!(TreeNode::children(&plan).len(), 2);
+
+    match TreeNode::copy(&plan, vec![values(vec![int(7)]), values(vec![int(8)])]) {
+      LogicalPlan::Join(JoinType::Left, Some(copied), left, right) => {
+        assert_eq!(copied.as_ref(), &condition);
+        assert_eq!(left.as_ref(), &values(vec![int(7)]));
+        assert_eq!(right.as_ref(), &values(vec![int(8)]));
+      },
+      other => panic!("expected Join, got {:?}", other),
+    }
+
+    let cross = join_node(JoinType::Cross, None, values(vec![int(1)]), values(vec![int(2)]));
+    assert_eq!(trees::plan_output(&cross), "Join(Cross)");
+  }
+
+  #[test]
+  fn test_plan_physical_join_schema() {
+    let left = || Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1), string("x")]])));
+    let right = || Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![vec![boolean(true)]])));
+    let describe = |join_type: JoinType| -> Vec<(Type, bool)> {
+      let plan = PhysicalPlan::NestedLoopJoin(join_type, None, left(), right());
+      plan.schema().unwrap().get().iter()
+        .map(|f| (f.data_type().clone(), f.nullable()))
+        .collect()
+    };
+    assert_eq!(
+      describe(JoinType::Inner),
+      vec![(Type::INT, false), (Type::TEXT, false), (Type::BOOL, false)]
+    );
+    assert_eq!(
+      describe(JoinType::Left),
+      vec![(Type::INT, false), (Type::TEXT, false), (Type::BOOL, true)]
+    );
+    assert_eq!(
+      describe(JoinType::Right),
+      vec![(Type::INT, true), (Type::TEXT, true), (Type::BOOL, false)]
+    );
+    assert_eq!(
+      describe(JoinType::Full),
+      vec![(Type::INT, true), (Type::TEXT, true), (Type::BOOL, true)]
+    );
+
+    let plan = PhysicalPlan::NestedLoopJoin(JoinType::Cross, None, left(), right());
+    assert_eq!(TreeNode::children(&plan).len(), 2);
+    assert_eq!(trees::plan_output(&plan), "NestedLoopJoin(Cross)");
+    let swapped = vec![
+      PhysicalPlan::LocalRelation(Rc::new(vec![vec![boolean(true)]])),
+      PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1), string("x")]])),
+    ];
+    match TreeNode::copy(&plan, swapped) {
+      PhysicalPlan::NestedLoopJoin(JoinType::Cross, None, l, r) => {
+        assert_eq!(l.schema().unwrap().len(), 1);
+        assert_eq!(r.schema().unwrap().len(), 2);
+      },
+      other => panic!("expected Join, got {:?}", other),
+    }
   }
 }
 

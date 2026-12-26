@@ -529,6 +529,55 @@ Aggregation keeps the state of every group in memory, one entry per distinct com
 
 ---
 
+## 18. JOIN
+
+### 18.1 Syntax
+
+```
+FROM a [INNER] JOIN b ON <condition>
+FROM a LEFT  [OUTER] JOIN b ON <condition>
+FROM a RIGHT [OUTER] JOIN b ON <condition>
+FROM a FULL  [OUTER] JOIN b ON <condition>
+FROM a CROSS JOIN b
+FROM a, b
+```
+
+`a, b` is the same as `a CROSS JOIN b`. Joins are left-associative: `a JOIN b ON .. JOIN c ON ..` is `(a JOIN b) JOIN c`. Each side is a table, optionally with an alias, or a subquery. `ON` is required for every join except `CROSS JOIN`, which does not take one. `USING` and `NATURAL` are not supported.
+
+### 18.2 Result rows
+
+The columns of the result are the columns of the left side followed by the columns of the right side. A pair of a left row and a right row *matches* if the condition is `TRUE` for it; a condition that is `FALSE` or `NULL` does not match (Section 2.7).
+
+| Join type | Rows |
+|-----------|------|
+| `INNER` | Every matching pair. |
+| `CROSS`, `,` | Every pair, there is no condition. |
+| `LEFT` | Every matching pair, and every left row that has no match, with `NULL` for all right columns. |
+| `RIGHT` | Every matching pair, and every right row that has no match, with `NULL` for all left columns. |
+| `FULL` | Every matching pair, and the unmatched rows of both sides, each with `NULL` for the other side. |
+
+A row that matches several rows of the other side appears once for each pair. The order of the result rows is not defined; use `ORDER BY` to sort them.
+
+### 18.3 The condition
+
+The condition must have type `BOOL`, as for `WHERE` (Section 12.1). It cannot contain an aggregate function. It can refer to the columns of both sides, which includes the columns of every table joined earlier in the chain, but not to the tables that come later. `WHERE` is applied to the joined rows, after the join: for an outer join, a condition in `ON` decides which rows are matched, whereas a condition in `WHERE` removes rows from the result, including the `NULL`-extended ones.
+
+### 18.4 Columns and names
+
+Every column keeps the qualifier it has in its own side (Section 14): the table name or alias, or the subquery alias. An unqualified column name that exists on both sides is ambiguous and is an error ("Duplicate expressions found"); qualify it (`t.a`). A table that is joined with itself needs an alias for each side, otherwise a qualified reference matches both sides and is ambiguous.
+
+`*` expands to all the columns of the left side followed by those of the right side, in order, so duplicate names can appear in the result. `t.*` expands to the columns of `t` only. The pseudo-column `_rowid_` belongs to a table and is not visible through a join.
+
+### 18.5 Nullability
+
+For `LEFT` and `FULL` joins every column of the right side is nullable, and for `RIGHT` and `FULL` joins every column of the left side is nullable, whatever they are in the table.
+
+### 18.6 Memory
+
+The join is a nested loop: the right side is read into memory once, and the result is built in memory, both accounted against the query memory pool. Spilling to disk is not implemented: a join that exceeds the pool aborts with a "spill to disk is not implemented" error.
+
+---
+
 ## Appendix: PostgreSQL Compatibility Notes
 
 tunadb follows PostgreSQL semantics with the following intentional differences:

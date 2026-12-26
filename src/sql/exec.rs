@@ -15,11 +15,18 @@ use crate::sql::catalog::{
 };
 use crate::sql::key::{KeyValue, encode_key_part};
 use crate::sql::mem::{MemSize, MemoryPool, Reservation, spill_unimplemented};
-use crate::sql::plan::{AggregateKind, Expression, LogicalPlan, PhysicalPlan, SortKey};
+use crate::sql::plan::{
+  AggregateKind,
+  Expression,
+  JoinType,
+  LogicalPlan,
+  PhysicalPlan,
+  SortKey,
+};
 use crate::sql::trees;
 use crate::sql::row::Row;
 use crate::sql::session::Session;
-use crate::sql::types::Type;
+use crate::sql::types::{Fields, Type};
 use crate::storage::btree::BTreeIter;
 use crate::storage::txn::{TransactionRef, next_object_id};
 
@@ -692,6 +699,112 @@ fn key_value(value: &ExprEvalResult) -> KeyValue<'_> {
   }
 }
 
+// Returns the types of the columns of a schema.
+fn column_types(fields: &Fields) -> Vec<Type> {
+  fields.get().iter().map(|field| field.data_type().clone()).collect()
+}
+
+// Copies the columns `0..types.len()` of `src` into `dst` starting at the column `offset`. Columns
+// of `src` after those, such as the internal ones of a table row, are not copied.
+fn copy_columns(src: &Row, dst: &mut Row, offset: usize, types: &[Type]) -> Res<()> {
+  for (i, tpe) in types.iter().enumerate() {
+    set_value(dst, offset + i, &read_column(src, i, tpe)?);
+  }
+  Ok(())
+}
+
+// Joins the rows of `left` and `right` with a nested loop (SQL_SEMANTICS.md section 18). A joined
+// row is the columns of the left row followed by the columns of the right row, `condition` is
+// evaluated against it and None matches every pair.
+// This is a blocking operator: the right side is read into memory once, and the joined rows are
+// buffered, both charged to the memory pool. Rows are returned in the order of the left side,
+// followed by the right rows that have no match for RIGHT and FULL joins.
+fn join_rows(
+  pool: &Rc<MemoryPool>,
+  join_type: JoinType,
+  condition: Option<&Expression>,
+  left_types: &[Type],
+  right_types: &[Type],
+  left: RowIter,
+  right: RowIter,
+) -> Res<RowIter> {
+  let mut reservation = pool.reservation("Join");
+  let preserves_left = matches!(join_type, JoinType::Left | JoinType::Full);
+  let preserves_right = matches!(join_type, JoinType::Right | JoinType::Full);
+  let width = left_types.len() + right_types.len();
+
+  let mut right_rows: Vec<Row> = Vec::new();
+  let mut right_bytes = 0usize;
+  for result in right {
+    let row = result?;
+    let cost = row.mem_size();
+    if !reservation.try_grow(cost) {
+      // TODO: partition both sides by the join key and join the partitions one by one.
+      spill_unimplemented("Join", cost, pool);
+    }
+    right_bytes += cost;
+    right_rows.push(row);
+  }
+
+  let mut right_matched = vec![false; right_rows.len()];
+  let mut joined_rows: Vec<Row> = Vec::new();
+  let mut push = |reservation: &mut Reservation, row: Row| {
+    let cost = row.mem_size();
+    if !reservation.try_grow(cost) {
+      spill_unimplemented("Join", cost, pool);
+    }
+    joined_rows.push(row);
+  };
+
+  for result in left {
+    let left_row = result?;
+    // The left columns stay in the scratch row, the right ones are replaced for every pair.
+    let mut scratch = Row::new(width);
+    copy_columns(&left_row, &mut scratch, 0, left_types)?;
+
+    let mut matched = false;
+    for (i, right_row) in right_rows.iter().enumerate() {
+      copy_columns(right_row, &mut scratch, left_types.len(), right_types)?;
+      let is_match = match condition {
+        None => true,
+        Some(condition) => match expr_eval(condition, &scratch)? {
+          ExprEvalResult::Bool(value) => value,
+          // A NULL condition does not match (SQL_SEMANTICS.md section 18.2).
+          ExprEvalResult::Null => false,
+          other => unreachable!("Join: unexpected condition result {:?}", other),
+        },
+      };
+      if is_match {
+        matched = true;
+        right_matched[i] = true;
+        push(&mut reservation, scratch.clone());
+      }
+    }
+
+    if !matched && preserves_left {
+      // The right columns are NULL.
+      let mut row = Row::new(width);
+      copy_columns(&left_row, &mut row, 0, left_types)?;
+      push(&mut reservation, row);
+    }
+  }
+
+  if preserves_right {
+    for (i, right_row) in right_rows.iter().enumerate() {
+      if !right_matched[i] {
+        let mut row = Row::new(width);
+        copy_columns(right_row, &mut row, left_types.len(), right_types)?;
+        push(&mut reservation, row);
+      }
+    }
+  }
+
+  // The right rows are no longer needed, only the joined rows stay reserved.
+  drop(right_rows);
+  reservation.shrink(right_bytes);
+  Ok(RowIter::from_reserved(joined_rows, reservation))
+}
+
 // Drains `child`, orders its rows by `keys`, and returns an iterator over the sorted rows.
 // This is a blocking operator: all rows are buffered, charged to the memory pool as they arrive.
 // Rows with equal keys keep their input order.
@@ -1236,6 +1349,21 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       row.set_i64(0, rows_affected);
       RowIter::from_vec(session.memory_pool(), "InsertInto", vec![row])
     },
+    PhysicalPlan::NestedLoopJoin(join_type, ref condition, ref left, ref right) => {
+      let left_types = column_types(&left.schema()?);
+      let right_types = column_types(&right.schema()?);
+      let left_iter = execute(session, txn, left)?;
+      let right_iter = execute(session, txn, right)?;
+      join_rows(
+        session.memory_pool(),
+        *join_type,
+        condition.as_deref(),
+        &left_types,
+        &right_types,
+        left_iter,
+        right_iter,
+      )
+    },
     PhysicalPlan::Limit(ref limit, ref child) => {
       let child_iter = execute(session, txn, child)?;
       Ok(RowIter::limit(*limit, child_iter))
@@ -1291,7 +1419,8 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
 mod tests {
   use std::rc::Rc;
   use super::{
-    Accumulator, ExprEvalResult, RowIter, aggregate_rows, cmp_floats, execute, expr_eval, sort_rows,
+    Accumulator, ExprEvalResult, RowIter, aggregate_rows, cmp_floats, execute, expr_eval, join_rows,
+    sort_rows,
   };
   use crate::common::error::Error;
   use crate::sql::mem::{MemSize, MemoryPool};
@@ -2862,6 +2991,417 @@ mod tests {
     let out: Vec<(i32, i64, i64)> =
       rows.iter().map(|r| (r.get_i32(0), r.get_i64(1), r.get_i64(2))).collect();
     assert_eq!(out, vec![(2, 2, 4), (3, 1, 3)]);
+  }
+
+  //======
+  // Join
+  //======
+
+  fn nullable_int_row(value: Option<i32>) -> Row {
+    match value {
+      Some(value) => int_row(value),
+      None => {
+        let mut row = Row::new(1);
+        row.set_null(0, true);
+        row
+      },
+    }
+  }
+
+  // The condition `left = right` over a joined row of two INT columns.
+  fn left_equals_right() -> Expression {
+    equals(input_ref(0, "l", Type::INT, true), input_ref(1, "r", Type::INT, true))
+  }
+
+  // Joins rows of one INT column on both sides and returns the (left, right) pairs, sorted.
+  fn joined_ints(
+    join_type: crate::sql::plan::JoinType,
+    condition: Option<&Expression>,
+    left: &[Option<i32>],
+    right: &[Option<i32>],
+  ) -> Vec<(Option<i32>, Option<i32>)> {
+    let pool = MemoryPool::new(usize::MAX);
+    let left_rows = left.iter().map(|v| nullable_int_row(*v)).collect();
+    let right_rows = right.iter().map(|v| nullable_int_row(*v)).collect();
+    let iter = join_rows(
+      &pool,
+      join_type,
+      condition,
+      &[Type::INT],
+      &[Type::INT],
+      vec_iter(left_rows),
+      vec_iter(right_rows),
+    ).unwrap();
+    let get = |row: &Row, i: usize| if row.is_null(i) { None } else { Some(row.get_i32(i)) };
+    let mut pairs: Vec<(Option<i32>, Option<i32>)> =
+      collect_rows(iter).iter().map(|row| (get(row, 0), get(row, 1))).collect();
+    pairs.sort();
+    pairs
+  }
+
+  #[test]
+  fn test_join_rows_inner() {
+    use crate::sql::plan::JoinType;
+    let condition = left_equals_right();
+    let pairs = joined_ints(
+      JoinType::Inner,
+      Some(&condition),
+      &[Some(1), Some(2), Some(3)],
+      &[Some(2), Some(3), Some(3), Some(4)]
+    );
+    assert_eq!(pairs, vec![(Some(2), Some(2)), (Some(3), Some(3)), (Some(3), Some(3))]);
+  }
+
+  #[test]
+  fn test_join_rows_left() {
+    use crate::sql::plan::JoinType;
+    let condition = left_equals_right();
+    let pairs = joined_ints(
+      JoinType::Left,
+      Some(&condition),
+      &[Some(1), Some(2), Some(3)],
+      &[Some(2), Some(4)]
+    );
+    assert_eq!(pairs, vec![(Some(1), None), (Some(2), Some(2)), (Some(3), None)]);
+  }
+
+  #[test]
+  fn test_join_rows_right() {
+    use crate::sql::plan::JoinType;
+    let condition = left_equals_right();
+    let pairs = joined_ints(
+      JoinType::Right,
+      Some(&condition),
+      &[Some(1), Some(2), Some(3)],
+      &[Some(2), Some(4)]
+    );
+    assert_eq!(pairs, vec![(None, Some(4)), (Some(2), Some(2))]);
+  }
+
+  #[test]
+  fn test_join_rows_full() {
+    use crate::sql::plan::JoinType;
+    let condition = left_equals_right();
+    let pairs = joined_ints(
+      JoinType::Full,
+      Some(&condition),
+      &[Some(1), Some(2), Some(3)],
+      &[Some(2), Some(4)]
+    );
+    assert_eq!(
+      pairs,
+      vec![(None, Some(4)), (Some(1), None), (Some(2), Some(2)), (Some(3), None)]
+    );
+  }
+
+  #[test]
+  fn test_join_rows_cross_pairs_every_row() {
+    use crate::sql::plan::JoinType;
+    let pairs = joined_ints(
+      JoinType::Cross,
+      None,
+      &[Some(1), Some(2), Some(3)],
+      &[Some(7), Some(8)]
+    );
+    assert_eq!(
+      pairs,
+      vec![
+        (Some(1), Some(7)), (Some(1), Some(8)),
+        (Some(2), Some(7)), (Some(2), Some(8)),
+        (Some(3), Some(7)), (Some(3), Some(8)),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_join_rows_inner_without_condition_matches_every_pair() {
+    use crate::sql::plan::JoinType;
+    let pairs = joined_ints(JoinType::Inner, None, &[Some(1), Some(2)], &[Some(5)]);
+    assert_eq!(pairs, vec![(Some(1), Some(5)), (Some(2), Some(5))]);
+  }
+
+  #[test]
+  fn test_join_rows_null_condition_does_not_match() {
+    use crate::sql::plan::JoinType;
+    let condition = left_equals_right();
+    // NULL = NULL is NULL, not TRUE.
+    let pairs = joined_ints(JoinType::Inner, Some(&condition), &[None, Some(1)], &[None, Some(1)]);
+    assert_eq!(pairs, vec![(Some(1), Some(1))]);
+    // The NULL rows are unmatched and kept by a full join.
+    let pairs = joined_ints(JoinType::Full, Some(&condition), &[None, Some(1)], &[None, Some(1)]);
+    assert_eq!(
+      pairs,
+      vec![(None, None), (None, None), (Some(1), Some(1))]
+    );
+  }
+
+  #[test]
+  fn test_join_rows_false_condition_keeps_only_unmatched_rows() {
+    use crate::sql::plan::JoinType;
+    let never = boolean(false);
+    assert_eq!(joined_ints(JoinType::Inner, Some(&never), &[Some(1)], &[Some(2)]), vec![]);
+    assert_eq!(
+      joined_ints(JoinType::Left, Some(&never), &[Some(1)], &[Some(2)]),
+      vec![(Some(1), None)]
+    );
+    assert_eq!(
+      joined_ints(JoinType::Right, Some(&never), &[Some(1)], &[Some(2)]),
+      vec![(None, Some(2))]
+    );
+    assert_eq!(
+      joined_ints(JoinType::Full, Some(&never), &[Some(1)], &[Some(2)]),
+      vec![(None, Some(2)), (Some(1), None)]
+    );
+  }
+
+  #[test]
+  fn test_join_rows_with_an_empty_side() {
+    use crate::sql::plan::JoinType;
+    let condition = left_equals_right();
+    let some = [Some(1), Some(2)];
+    for join_type in [JoinType::Inner, JoinType::Cross, JoinType::Right] {
+      assert_eq!(joined_ints(join_type, Some(&condition), &some, &[]), vec![], "{}", join_type);
+    }
+    for join_type in [JoinType::Inner, JoinType::Cross, JoinType::Left] {
+      assert_eq!(joined_ints(join_type, Some(&condition), &[], &some), vec![], "{}", join_type);
+    }
+    assert_eq!(
+      joined_ints(JoinType::Left, Some(&condition), &some, &[]),
+      vec![(Some(1), None), (Some(2), None)]
+    );
+    assert_eq!(
+      joined_ints(JoinType::Right, Some(&condition), &[], &some),
+      vec![(None, Some(1)), (None, Some(2))]
+    );
+    assert_eq!(
+      joined_ints(JoinType::Full, Some(&condition), &some, &some),
+      vec![(Some(1), Some(1)), (Some(2), Some(2))]
+    );
+    assert_eq!(joined_ints(JoinType::Full, Some(&condition), &[], &[]), vec![]);
+  }
+
+  #[test]
+  fn test_join_rows_every_column_type_and_null() {
+    use crate::sql::plan::JoinType;
+    let left_types = [Type::BOOL, Type::INT, Type::TEXT, Type::DOUBLE];
+    let right_types = [Type::BIGINT, Type::FLOAT, Type::TEXT];
+
+    let mut left = Row::new(4);
+    left.set_bool(0, true);
+    left.set_i32(1, -7);
+    left.set_str(2, "héllo");
+    left.set_null(3, true);
+    let mut right = Row::new(3);
+    right.set_i64(0, i64::MIN);
+    right.set_null(1, true);
+    right.set_str(2, "");
+
+    let pool = MemoryPool::new(usize::MAX);
+    let iter = join_rows(
+      &pool, JoinType::Cross, None, &left_types, &right_types,
+      vec_iter(vec![left]), vec_iter(vec![right])
+    ).unwrap();
+    let rows = collect_rows(iter);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.num_fields(), 7);
+    assert!(row.get_bool(0));
+    assert_eq!(row.get_i32(1), -7);
+    assert_eq!(row.get_str(2), "héllo");
+    assert!(row.is_null(3));
+    assert_eq!(row.get_i64(4), i64::MIN);
+    assert!(row.is_null(5));
+    assert_eq!(row.get_str(6), "");
+  }
+
+  #[test]
+  fn test_join_rows_unmatched_rows_keep_their_values() {
+    use crate::sql::plan::JoinType;
+    let types = [Type::TEXT, Type::DOUBLE];
+    let make = |s: &str, d: f64| {
+      let mut row = Row::new(2);
+      row.set_str(0, s);
+      row.set_f64(1, d);
+      row
+    };
+    let pool = MemoryPool::new(usize::MAX);
+    let iter = join_rows(
+      &pool, JoinType::Full, Some(&boolean(false)), &types, &types,
+      vec_iter(vec![make("left", 1.5)]), vec_iter(vec![make("right", 2.5)])
+    ).unwrap();
+    let rows = collect_rows(iter);
+    assert_eq!(rows.len(), 2);
+    // The unmatched left rows come first, then the unmatched right rows.
+    assert_eq!(rows[0].get_str(0), "left");
+    assert_eq!(rows[0].get_f64(1), 1.5);
+    assert!(rows[0].is_null(2) && rows[0].is_null(3));
+    assert!(rows[1].is_null(0) && rows[1].is_null(1));
+    assert_eq!(rows[1].get_str(2), "right");
+    assert_eq!(rows[1].get_f64(3), 2.5);
+  }
+
+  #[test]
+  fn test_join_rows_ignores_columns_after_the_schema() {
+    use crate::sql::plan::JoinType;
+    // A table row ends with the internal `_rowid_` column, which is not part of the schema.
+    let with_rowid = |value: i32, rowid: i64| {
+      let mut row = Row::new(2);
+      row.set_i32(0, value);
+      row.set_i64(1, rowid);
+      row
+    };
+    let pool = MemoryPool::new(usize::MAX);
+    let iter = join_rows(
+      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT],
+      vec_iter(vec![with_rowid(1, 100)]), vec_iter(vec![with_rowid(2, 200)])
+    ).unwrap();
+    let rows = collect_rows(iter);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].num_fields(), 2);
+    assert_eq!((rows[0].get_i32(0), rows[0].get_i32(1)), (1, 2));
+  }
+
+  #[test]
+  fn test_join_rows_condition_error_is_returned() {
+    use crate::sql::plan::JoinType;
+    // 1 / l fails for l = 0.
+    let condition = equals(divide(int(1), input_ref(0, "l", Type::INT, true)), int(1));
+    let pool = MemoryPool::new(usize::MAX);
+    let result = join_rows(
+      &pool, JoinType::Inner, Some(&condition), &[Type::INT], &[Type::INT],
+      vec_iter(vec![int_row(1), int_row(0)]), vec_iter(vec![int_row(5)])
+    );
+    assert!(result.is_err());
+  }
+
+  #[test]
+  fn test_join_rows_child_error_is_returned() {
+    use crate::sql::plan::JoinType;
+    let pool = MemoryPool::new(usize::MAX);
+    let failing = || {
+      let rows = vec![int_row(1)];
+      let filter = RowIter::filter(
+        Rc::new(equals(divide(int(1), int(0)), int(1))),
+        vec_iter(rows)
+      );
+      filter
+    };
+    let result = join_rows(
+      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT], failing(), vec_iter(vec![])
+    );
+    assert!(result.is_err(), "the left side fails");
+    let result = join_rows(
+      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT], vec_iter(vec![]), failing()
+    );
+    assert!(result.is_err(), "the right side fails");
+  }
+
+  #[test]
+  fn test_join_rows_memory_is_charged_and_released() {
+    use crate::sql::plan::JoinType;
+    let pool = MemoryPool::new(usize::MAX);
+    let rows = |n: i32| (0..n).map(int_row).collect::<Vec<_>>();
+    let mut iter = join_rows(
+      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT],
+      vec_iter(rows(10)), vec_iter(rows(10))
+    ).unwrap();
+    // The right rows are released, the 100 joined rows stay charged until they are consumed.
+    let held = pool.used();
+    assert!(held > 0);
+    iter.next().unwrap().unwrap();
+    assert!(pool.used() < held);
+    drop(iter);
+    assert_eq!(pool.used(), 0);
+    assert!(pool.peak() >= held, "the right side was charged while joining");
+  }
+
+  #[test]
+  #[should_panic(expected = "Spill to disk is not implemented: Join needed")]
+  fn test_join_rows_right_side_exceeding_the_pool_aborts() {
+    use crate::sql::plan::JoinType;
+    let pool = MemoryPool::new(1024);
+    let right = (0..100).map(int_row).collect();
+    let _ = join_rows(
+      &pool, JoinType::Inner, None, &[Type::INT], &[Type::INT],
+      vec_iter(vec![int_row(1)]), vec_iter(right)
+    );
+  }
+
+  #[test]
+  #[should_panic(expected = "Spill to disk is not implemented: Join needed")]
+  fn test_join_rows_result_exceeding_the_pool_aborts() {
+    use crate::sql::plan::JoinType;
+    // The right side fits, the cross product does not.
+    let pool = MemoryPool::new(8 * 1024);
+    let side = || (0..20).map(int_row).collect::<Vec<_>>();
+    let _ = join_rows(
+      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT],
+      vec_iter(side()), vec_iter(side())
+    );
+  }
+
+  #[test]
+  fn test_exec_join_plan() {
+    use crate::sql::plan::JoinType;
+    let mut dbc = init_db();
+    let rows = dbc.with_txn(false, |txn| {
+      let left = PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1)], vec![int(2)]]));
+      let right = PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(2)], vec![int(3)]]));
+      let plan = PhysicalPlan::NestedLoopJoin(
+        JoinType::Full,
+        Some(Rc::new(left_equals_right())),
+        Rc::new(left),
+        Rc::new(right),
+      );
+      collect_rows(execute(&Session::builder().build(), &txn, &plan).unwrap())
+    });
+    let get = |row: &Row, i: usize| if row.is_null(i) { None } else { Some(row.get_i32(i)) };
+    let mut pairs: Vec<_> = rows.iter().map(|r| (get(r, 0), get(r, 1))).collect();
+    pairs.sort();
+    assert_eq!(pairs, vec![(None, Some(3)), (Some(1), None), (Some(2), Some(2))]);
+  }
+
+  #[test]
+  fn test_exec_join_of_tables_ignores_the_rowid() {
+    use crate::sql::plan::JoinType;
+    let mut dbc = init_db();
+    setup_table(&mut dbc, "l", &[("a", Type::INT)]);
+    setup_table(&mut dbc, "r", &[("b", Type::TEXT)]);
+    let session = Session::builder().build();
+    let insert = |dbc: &mut db::DB, table: &str, values: Vec<Vec<Expression>>| {
+      let values = Rc::new(values);
+      dbc.with_txn(true, |txn| {
+        let (schema_info, table_info) = catalog::get_relation(&txn, "default", table).unwrap();
+        let plan = PhysicalPlan::InsertInto(
+          Rc::new(schema_info),
+          Rc::new(table_info),
+          Rc::new(vec![0]),
+          Rc::new(PhysicalPlan::LocalRelation(values.clone())),
+        );
+        collect_rows(execute(&session, &txn, &plan).unwrap());
+      });
+    };
+    insert(&mut dbc, "l", vec![vec![int(1)], vec![int(2)]]);
+    insert(&mut dbc, "r", vec![vec![string("x")]]);
+    let rows = dbc.with_txn(false, |txn| {
+      let (left_schema, left_table) = catalog::get_relation(&txn, "default", "l").unwrap();
+      let (right_schema, right_table) = catalog::get_relation(&txn, "default", "r").unwrap();
+      let plan = PhysicalPlan::NestedLoopJoin(
+        JoinType::Cross,
+        None,
+        Rc::new(PhysicalPlan::SeqScan(Rc::new(left_schema), Rc::new(left_table))),
+        Rc::new(PhysicalPlan::SeqScan(Rc::new(right_schema), Rc::new(right_table))),
+      );
+      collect_rows(execute(&session, &txn, &plan).unwrap())
+    });
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+      assert_eq!(row.num_fields(), 2);
+      assert_eq!(row.get_str(1), "x");
+    }
+    let mut left: Vec<i32> = rows.iter().map(|r| r.get_i32(0)).collect();
+    left.sort();
+    assert_eq!(left, vec![1, 2]);
   }
 }
 

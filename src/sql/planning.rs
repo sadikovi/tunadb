@@ -51,6 +51,16 @@ fn plan_node(logical: &LogicalPlan) -> Res<PhysicalPlan> {
         Rc::new(plan_node(query)?),
       ))
     },
+    LogicalPlan::Join(join_type, ref condition, ref left, ref right) => {
+      Ok(
+        PhysicalPlan::NestedLoopJoin(
+          *join_type,
+          condition.clone(),
+          Rc::new(plan_node(left)?),
+          Rc::new(plan_node(right)?)
+        )
+      )
+    },
     LogicalPlan::Limit(limit, ref child) => {
       Ok(PhysicalPlan::Limit(*limit, Rc::new(plan_node(child)?)))
     },
@@ -84,7 +94,7 @@ mod tests {
   use std::rc::Rc;
   use super::*;
   use crate::sql::catalog::{self, RelationType};
-  use crate::sql::plan::{AggregateKind, LogicalPlan, PhysicalPlan};
+  use crate::sql::plan::{AggregateKind, JoinType, LogicalPlan, PhysicalPlan};
   use crate::sql::plan::dsl::*;
   use crate::sql::types::{Field, Fields, Type};
   use crate::storage::db;
@@ -330,6 +340,37 @@ mod tests {
     );
     let names: Vec<String> = fields.get().iter().map(|f| f.name().to_string()).collect();
     assert_eq!(names, vec!["k".to_string(), "count".to_string()]);
+  }
+
+  #[test]
+  fn test_plan_join() {
+    let left = || LogicalPlan::LocalRelation(Rc::new(vec![vec![int(1)]]));
+    let right = || LogicalPlan::Subquery(
+      Rc::new("s".to_string()),
+      Rc::new(LogicalPlan::LocalRelation(Rc::new(vec![vec![string("x")]])))
+    );
+    let condition = equals(
+      input_ref(0, "a", Type::INT, false),
+      input_ref(1, "b", Type::TEXT, false)
+    );
+    for join_type in [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full] {
+      let logical = join_node(join_type, Some(condition.clone()), left(), right());
+      let (fields, physical) = plan(&logical).unwrap();
+      assert_eq!(
+        physical,
+        PhysicalPlan::NestedLoopJoin(
+          join_type,
+          Some(Rc::new(condition.clone())),
+          Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1)]]))),
+          // The subquery wrapper is gone.
+          Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![vec![string("x")]])))
+        )
+      );
+      assert_eq!(fields.len(), 2, "{}", join_type);
+    }
+
+    let (_, physical) = plan(&join_node(JoinType::Cross, None, left(), right())).unwrap();
+    assert!(matches!(physical, PhysicalPlan::NestedLoopJoin(JoinType::Cross, None, _, _)));
   }
 }
 
