@@ -381,6 +381,10 @@ A subquery without an explicit alias is assigned the internal alias `__subquery_
 
 Column references into a subquery must be qualified with the subquery alias when ambiguity exists between the outer and inner scopes.
 
+### 14.3 Table aliases
+
+A table alias (`FROM t x` or `FROM t AS x`) replaces the name of the table for the whole query: its columns are qualified with the alias (`x.a`, `x.*`), and the table name and the schema-qualified name (`t.a`, `s.t.a`) no longer refer to them. Without an alias, a table's columns are qualified with the table name, optionally preceded by the schema name. Unqualified column names are not affected.
+
 ---
 
 ## 15. CASE WHEN

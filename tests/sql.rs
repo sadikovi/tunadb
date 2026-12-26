@@ -1566,3 +1566,50 @@ fn test_quoted_identifier_schema() {
   query(&mut db, "DROP SCHEMA \"MySchema\" CASCADE");
 }
 
+//=========================
+// Table aliases (14.3)
+//=========================
+
+#[test]
+fn test_table_alias_qualifies_columns() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT x.a, x.b FROM t x WHERE x.a = 2");
+  assert_rows(&rows, &[&[Val::Int(2), Val::Int(20)]]);
+  let rows = query(&mut db, "SELECT x.a FROM t AS x ORDER BY x.a DESC LIMIT 1");
+  assert_rows(&rows, &[&[Val::Int(3)]]);
+  let rows = query(&mut db, "SELECT x.* FROM t x WHERE x.b = 10");
+  assert_rows(&rows, &[&[Val::Int(1), Val::Int(10)]]);
+  // Unqualified columns still work.
+  let rows = query(&mut db, "SELECT a FROM t x WHERE b = 30");
+  assert_rows(&rows, &[&[Val::Int(3)]]);
+}
+
+#[test]
+fn test_table_alias_hides_table_name() {
+  let mut db = setup_ab();
+  query_err(&mut db, "SELECT t.a FROM t x", "Unknown expressions found");
+  query_err(&mut db, "SELECT a FROM t x WHERE t.b = 10", "Unknown expressions found");
+  query_err(&mut db, "SELECT t.* FROM t x", "Unknown expressions found");
+  // Without an alias the table name works.
+  let rows = query(&mut db, "SELECT t.a FROM t WHERE t.b = 10");
+  assert_rows(&rows, &[&[Val::Int(1)]]);
+}
+
+#[test]
+fn test_table_alias_in_subquery() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT s.a FROM (SELECT x.a FROM t x WHERE x.b > 10) s ORDER BY s.a");
+  assert_rows(&rows, &[&[Val::Int(2)], &[Val::Int(3)]]);
+}
+
+#[test]
+fn test_star_with_unknown_qualifier_is_an_error() {
+  let mut db = setup_ab();
+  query_err(&mut db, "SELECT zzz.* FROM t", "Unknown expressions found");
+  query_err(&mut db, "SELECT t.*, zzz.* FROM t", "Unknown expressions found");
+  // A subquery alias hides the names inside it.
+  query_err(&mut db, "SELECT t.* FROM (SELECT a FROM t) s", "Unknown expressions found");
+  let rows = query(&mut db, "SELECT s.* FROM (SELECT a FROM t) s WHERE s.a = 1");
+  assert_rows(&rows, &[&[Val::Int(1)]]);
+}
+

@@ -434,14 +434,25 @@ fn resolve_expressions(
   for expr in expressions {
     match expr {
       Expression::Star(ref parts) => {
+        let mut matched = false;
         for (ctx, input_expr) in input {
           if ctx.matches_suffix(parts) {
+            matched = true;
             // Internal pseudo-columns (e.g. _rowid_) are excluded from star expansion.
             // They can still be selected explicitly by name.
             if !is_internal_column_ref(input_expr) {
               resolved_expressions.push(input_expr.clone());
             }
           }
+        }
+
+        // A qualifier that matches no relation is an error, as for a column.
+        if !matched && !parts.is_empty() {
+          return Err(
+            Error::SQLAnalysisExpressionError(
+              format!("{}: {:?}", UNKNOWN_EXPRESSIONS_MESSAGE, expr)
+            )
+          );
         }
       },
       _ => resolved_expressions.push(resolve_expression(expr, input)?),
@@ -2313,4 +2324,33 @@ mod tests {
       other => panic!("expected InsertInto, got {:?}", other),
     }
   }
+
+  #[test]
+  fn test_analyse_table_alias_replaces_table_name() {
+    assert!(analyse_sql("select x.a from t x").is_ok());
+    assert!(analyse_sql("select x.a, x.b from t as x where x.a > 1").is_ok());
+    // The table name and the schema-qualified name are hidden by the alias.
+    for sql in ["select t.a from t x", "select default.t.a from t x"] {
+      let err = analyse_sql_err(sql);
+      assert!(err.to_string().contains("Unknown expressions found"), "{}: {}", sql, err);
+    }
+  }
+
+  #[test]
+  fn test_analyse_table_without_alias_keeps_its_names() {
+    assert!(analyse_sql("select t.a from t").is_ok());
+    assert!(analyse_sql("select default.t.a from t").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_star_with_unknown_qualifier() {
+    for sql in ["select zzz.* from t", "select t.*, zzz.* from t", "select t.* from t x"] {
+      let err = analyse_sql_err(sql);
+      assert!(err.to_string().contains("Unknown expressions found"), "{}: {}", sql, err);
+    }
+    assert!(analyse_sql("select t.* from t").is_ok());
+    assert!(analyse_sql("select default.t.* from t").is_ok());
+    assert!(analyse_sql("select x.* from t x").is_ok());
+  }
 }
+

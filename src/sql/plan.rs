@@ -889,14 +889,15 @@ impl LogicalPlan {
         Ok(output)
       },
       LogicalPlan::TableScan(ref schema_info, ref table_info, ref alias) => {
-        let ctx = Rc::new(
-          ExpressionContext::new(
-            vec![
-              schema_info.schema_name().to_string(),
-              table_info.relation_name().to_string(),
-            ]
-          )
-        );
+        // An alias replaces the table name: `FROM x t` is referenced as `t.a`, not `x.a`.
+        let origin = match alias {
+          Some(name) => vec![name.to_string()],
+          None => vec![
+            schema_info.schema_name().to_string(),
+            table_info.relation_name().to_string(),
+          ],
+        };
+        let ctx = Rc::new(ExpressionContext::new(origin));
         let num_fields = table_info.num_fields();
         let mut expressions = Vec::new();
         for idx in 0..num_fields {
