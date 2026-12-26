@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::Write;
 use std::mem::size_of;
 use crate::common::lru::LruCache;
-use crate::storage::block::{BlockManager, BlockManagerStats};
+use crate::storage::block::{BlockManager, BlockManagerStats, PageTracker};
 use crate::storage::page as pg;
 use crate::storage::smgr::{INVALID_PAGE_ID, StorageManager};
 
@@ -92,6 +92,7 @@ pub struct PageCache {
   lru: LruCache<u32>, // LRU cache for page ids
   free_offsets: Vec<usize>, // stack of free offsets
   freed_pids: Vec<u32>, // list of freed physical pages, needed for rollback
+  tracker: PageTracker, // defers freeing of pages that are still being read
   num_cache_hits: usize, // metric
   num_cache_misses: usize, // metric
 }
@@ -117,6 +118,7 @@ impl PageCache {
       lru: LruCache::new(),
       free_offsets: Vec::new(),
       freed_pids: Vec::new(),
+      tracker: PageTracker::default(),
       num_cache_hits: 0,
       num_cache_misses: 0,
     }
@@ -129,6 +131,34 @@ impl PageCache {
     self.virtual_page_id += 1;
     assert!(id < !VID_MASK, "Reached the limit of virtual ids");
     id | VID_MASK
+  }
+
+  // Frees the page, there must be no readers that can access it.
+  fn free_now(&mut self, id: u32) {
+    match self.offset_map.remove(&id) {
+      Some(PageInfo::VirtualMem(_, off, _)) => {
+        self.free_offsets.push(off);
+        self.lru.remove(id);
+      },
+      Some(PageInfo::VirtualDisk(_, pid, _)) => {
+        self.mngr.mark_as_free(pid);
+        self.lru.remove(id);
+      },
+      Some(PageInfo::Physical(off, _)) => {
+        self.mngr.mark_as_free(id);
+        self.free_offsets.push(off);
+        self.lru.remove(id);
+        self.freed_pids.push(id);
+      },
+      None if !is_virtual_page_id(id) => {
+        self.mngr.mark_as_free(id);
+        self.freed_pids.push(id);
+      },
+      None => {
+        // Virtual pages are expected to always be in the offset map.
+        panic!("Attempt to free non-existent virtual page {}", id);
+      },
+    }
   }
 
   // Increases capacity of the buffer and returns true if the operation was successful.
@@ -330,35 +360,32 @@ impl BlockManager for PageCache {
     write_bytes!(&mut self.buf[off..off + self.page_size], &buf[..]);
     self.offset_map.insert(vid, PageInfo::VirtualMem(vid, off, pg_type));
     self.lru.update(vid);
+    self.tracker.on_store(vid);
     vid
   }
 
   #[inline]
   fn free(&mut self, id: u32) {
-    match self.offset_map.remove(&id) {
-      Some(PageInfo::VirtualMem(_, off, _)) => {
-        self.free_offsets.push(off);
-        self.lru.remove(id);
-      },
-      Some(PageInfo::VirtualDisk(_, pid, _)) => {
-        self.mngr.mark_as_free(pid);
-        self.lru.remove(id);
-      },
-      Some(PageInfo::Physical(off, _)) => {
-        self.mngr.mark_as_free(id);
-        self.free_offsets.push(off);
-        self.lru.remove(id);
-        self.freed_pids.push(id);
-      },
-      None if !is_virtual_page_id(id) => {
-        self.mngr.mark_as_free(id);
-        self.freed_pids.push(id);
-      },
-      None => {
-        // Virtual pages are expected to always be in the offset map.
-        panic!("Attempt to free non-existent virtual page {}", id);
-      },
+    if self.tracker.on_free(id) {
+      self.free_now(id);
     }
+  }
+
+  #[inline]
+  fn open_read(&mut self) -> u64 {
+    self.tracker.open_read()
+  }
+
+  #[inline]
+  fn close_read(&mut self, reader: u64) {
+    for pid in self.tracker.close_read(reader) {
+      self.free_now(pid);
+    }
+  }
+
+  #[inline]
+  fn is_read_open(&self, reader: u64) -> bool {
+    self.tracker.is_read_open(reader)
   }
 
   // Commits (writes) all of the virtual pages to disk.
@@ -366,6 +393,11 @@ impl BlockManager for PageCache {
   // Returns vid -> pid mapping for any external references.
   #[inline]
   fn commit(&mut self) -> HashMap<u32, u32> {
+    // Pages that have been freed must not be committed.
+    for pid in self.tracker.reset() {
+      self.free_now(pid);
+    }
+
     // When we sync pages to disk, we need to replace all virtual ids with the physical page ids.
 
     let mut vid_to_pid = HashMap::new();
@@ -429,6 +461,9 @@ impl BlockManager for PageCache {
   // Does NOT call mngr.sync().
   #[inline]
   fn rollback(&mut self) {
+    // The deferred pages are either restored or cleaned up below, together with the other pages.
+    self.tracker.reset();
+
     let mut queue = Vec::new();
 
     // Collect all of the pages that we need to clean up without directly modifying the map.
@@ -488,6 +523,9 @@ impl BlockManager for PageCache {
       cache_mem_max: self.max_mem,
       cache_num_hits: self.num_cache_hits,
       cache_num_misses: self.num_cache_misses,
+      num_open_readers: self.tracker.num_open_readers(),
+      num_deferred_pages: self.tracker.num_deferred_pages(),
+      num_tracked_pages: self.tracker.num_tracked_pages(),
     }
   }
 }
@@ -501,13 +539,32 @@ pub struct NoPageCache {
   mngr: StorageManager,
   free_set: HashSet<u32>,
   write_set: HashSet<u32>,
+  tracker: PageTracker, // defers freeing of pages that are still being read
   num_cache_hits: usize,
 }
 
 impl NoPageCache {
   // Creates new no-op page cache.
   pub fn new(mngr: StorageManager) -> Self {
-    Self { mngr, free_set: HashSet::new(), write_set: HashSet::new(), num_cache_hits: 0 }
+    Self {
+      mngr,
+      free_set: HashSet::new(),
+      write_set: HashSet::new(),
+      tracker: PageTracker::default(),
+      num_cache_hits: 0
+    }
+  }
+
+  // Frees the page, there must be no readers that can access it.
+  fn free_now(&mut self, pid: u32) {
+    self.mngr.mark_as_free(pid);
+    // We have written this page so we don't need to restore it on rollback.
+    if self.write_set.contains(&pid) {
+      self.free_set.remove(&pid);
+      self.write_set.remove(&pid);
+    } else {
+      self.free_set.insert(pid);
+    }
   }
 }
 
@@ -527,23 +584,39 @@ impl BlockManager for NoPageCache {
   fn store(&mut self, buf: &[u8]) -> u32 {
     let pid = self.mngr.write_next(buf);
     self.write_set.insert(pid);
+    self.tracker.on_store(pid);
     pid
   }
 
   #[inline]
   fn free(&mut self, pid: u32) {
-    self.mngr.mark_as_free(pid);
-    // We have written this page so we don't need to restore it on rollback.
-    if self.write_set.contains(&pid) {
-      self.free_set.remove(&pid);
-      self.write_set.remove(&pid);
-    } else {
-      self.free_set.insert(pid);
+    if self.tracker.on_free(pid) {
+      self.free_now(pid);
     }
   }
 
   #[inline]
+  fn open_read(&mut self) -> u64 {
+    self.tracker.open_read()
+  }
+
+  #[inline]
+  fn close_read(&mut self, reader: u64) {
+    for pid in self.tracker.close_read(reader) {
+      self.free_now(pid);
+    }
+  }
+
+  #[inline]
+  fn is_read_open(&self, reader: u64) -> bool {
+    self.tracker.is_read_open(reader)
+  }
+
+  #[inline]
   fn commit(&mut self) -> HashMap<u32, u32> {
+    for pid in self.tracker.reset() {
+      self.free_now(pid);
+    }
     // Everything is already in storage manager, we do not need to commit anything.
     self.write_set.clear();
     self.free_set.clear();
@@ -552,6 +625,9 @@ impl BlockManager for NoPageCache {
 
   #[inline]
   fn rollback(&mut self) {
+    // The deferred pages have not been freed: the ones that we wrote are in the write set, and the
+    // others stay as they are.
+    self.tracker.reset();
     for &pid in &self.write_set {
       self.mngr.mark_as_free(pid);
     }
@@ -585,6 +661,9 @@ impl BlockManager for NoPageCache {
       cache_mem_max: self.mngr.estimated_mem_usage(),
       cache_num_hits: self.num_cache_hits,
       cache_num_misses: 0, // everything is in memory
+      num_open_readers: self.tracker.num_open_readers(),
+      num_deferred_pages: self.tracker.num_deferred_pages(),
+      num_tracked_pages: self.tracker.num_tracked_pages(),
     }
   }
 }
@@ -592,6 +671,8 @@ impl BlockManager for NoPageCache {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::cell::RefCell;
+  use std::rc::Rc;
   use rand::prelude::*;
   use crate::storage::btree;
 
@@ -815,5 +896,133 @@ mod tests {
     assert_eq!(cache.stats().page_size, page_size);
     assert_eq!(cache.stats().num_pages, 0);
     assert_eq!(cache.stats().num_free_pages, 0);
+  }
+
+  // Returns ids of all of the pages of the btree.
+  fn btree_pages(root: u32, cache: &Rc<RefCell<PageCache>>) -> HashSet<u32> {
+    let mut pages = HashSet::new();
+    let mut stack = vec![root];
+    let mut page = vec![0u8; cache.borrow().page_size()];
+    while let Some(id) = stack.pop() {
+      pages.insert(id);
+      cache.borrow_mut().load(id, &mut page);
+      if pg::page_type(&page) == pg::PageType::Internal {
+        for i in 0..pg::num_slots(&page) + 1 {
+          stack.push(pg::internal_get_ptr(&page, i));
+        }
+      }
+    }
+    pages
+  }
+
+  // Asserts that the cache keeps the pages of the provided btrees, and no other virtual pages.
+  fn assert_virtual_pages(cache: &Rc<RefCell<PageCache>>, btrees: &[&HashSet<u32>], msg: &str) {
+    let expected: HashSet<u32> = btrees.iter().flat_map(|pages| pages.iter().copied()).collect();
+    let actual: HashSet<u32> = cache.borrow().offset_map.keys()
+      .copied()
+      .filter(|&id| is_virtual_page_id(id))
+      .collect();
+    let num_missing = expected.difference(&actual).count();
+    let num_extra = actual.difference(&expected).count();
+    assert_eq!((num_missing, num_extra), (0, 0), "(missing, extra) pages, {}", msg);
+  }
+
+  #[test]
+  fn test_cache_page_tracker_stats() {
+    let caches: Vec<Rc<RefCell<dyn BlockManager>>> = vec![
+      Rc::new(RefCell::new(PageCache::new(1024, get_mngr(256)))),
+      Rc::new(RefCell::new(NoPageCache::new(get_mngr(256)))),
+    ];
+    for cache in caches {
+      let assert_stats = |readers: usize, deferred: usize, tracked: usize| {
+        let stats = cache.borrow().stats();
+        let actual = (stats.num_open_readers, stats.num_deferred_pages, stats.num_tracked_pages);
+        assert_eq!(actual, (readers, deferred, tracked));
+      };
+      let put = |root: u32, val: u8| btree::put(root, &[1], &[val], &mut *cache.borrow_mut());
+
+      // The btree has one page, every put replaces it.
+      let root = put(INVALID_PAGE_ID, 0);
+      assert_stats(0, 0, 0);
+
+      let reader1 = btree::BTreeIter::new(root, None, None, cache.clone());
+      assert_stats(1, 0, 0);
+      let root = put(root, 1);
+      assert_stats(1, 1, 1);
+      // The previous page was written after the reader was opened, it is not kept.
+      let root = put(root, 2);
+      assert_stats(1, 1, 1);
+
+      let reader2 = btree::BTreeIter::new(root, None, None, cache.clone());
+      let root = put(root, 3);
+      assert_stats(2, 2, 1);
+
+      drop(reader1);
+      assert_stats(1, 1, 1);
+      drop(reader2);
+      assert_stats(0, 0, 0);
+
+      // Commit closes the readers.
+      let reader = btree::BTreeIter::new(root, None, None, cache.clone());
+      put(root, 4);
+      assert_stats(1, 1, 1);
+      cache.borrow_mut().commit();
+      assert_stats(0, 0, 0);
+      drop(reader);
+      assert_stats(0, 0, 0);
+    }
+  }
+
+  #[test]
+  fn test_cache_keeps_only_pages_that_readers_need() {
+    // Readers are closed in both orders.
+    for close_first in [0, 1] {
+      let cache = Rc::new(RefCell::new(PageCache::new(1 * 1024 * 1024, get_mngr(256))));
+      let put = |root: u32, i: u32, val: u8| {
+        btree::put(root, &i.to_be_bytes(), &[val; 8], &mut *cache.borrow_mut())
+      };
+      let del = |root: u32, i: u32| btree::del(root, &i.to_be_bytes(), &mut *cache.borrow_mut());
+
+      let mut root = INVALID_PAGE_ID;
+      for i in 0..300 {
+        root = put(root, i, 0);
+      }
+      let pages0 = btree_pages(root, &cache);
+      assert_virtual_pages(&cache, &[&pages0], "no readers");
+
+      // Every key is changed several times, all of the intermediate pages must be freed.
+      let reader0 = btree::BTreeIter::new(root, None, None, cache.clone());
+      for val in 1..4 {
+        for i in 0..200 {
+          root = put(root, i, val);
+        }
+      }
+      let pages1 = btree_pages(root, &cache);
+      assert_virtual_pages(&cache, &[&pages0, &pages1], "one reader");
+
+      let reader1 = btree::BTreeIter::new(root, None, None, cache.clone());
+      for i in 100..300 {
+        root = del(root, i);
+      }
+      let pages2 = btree_pages(root, &cache);
+      assert_virtual_pages(&cache, &[&pages0, &pages1, &pages2], "two readers");
+
+      // Closing a reader frees the pages that only this reader needs.
+      let mut readers = vec![(reader0, &pages0), (reader1, &pages1)];
+      let (reader, _) = readers.remove(close_first);
+      drop(reader);
+      let (reader, pages) = readers.remove(0);
+      assert_virtual_pages(&cache, &[pages, &pages2], "one of the readers is closed");
+
+      // The other reader still sees its own data.
+      let vals: Vec<u8> = reader.map(|(_, val)| val[0]).collect();
+      let expected: Vec<u8> = if close_first == 0 {
+        (0..300).map(|i| if i < 200 { 3 } else { 0 }).collect()
+      } else {
+        vec![0; 300]
+      };
+      assert_eq!(vals, expected);
+      assert_virtual_pages(&cache, &[&pages2], "both readers are closed");
+    }
   }
 }

@@ -616,6 +616,15 @@ impl Iterator for RowIter {
         }
       },
       RowIter::ScanIter { table_info, iter } => {
+        // The rows are read lazily, which can happen after the end of the transaction.
+        if !iter.is_valid() {
+          *self = RowIter::EmptyIter;
+          return Some(Err(
+            Error::SQLExecutionError(
+              "The result is no longer valid, the data has been changed since".to_string()
+            )
+          ));
+        }
         iter.next().map(|(key, data)| {
           let user_row = Row::from_buf(table_info.relation_fields().len(), data);
           let mut dst = Row::new(table_info.num_fields());

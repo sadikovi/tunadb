@@ -1,5 +1,6 @@
 use tunadb::api::Database;
 use tunadb::common::error::Res;
+use tunadb::sql::exec::RowIter;
 use tunadb::sql::row::Row;
 
 //=========
@@ -928,6 +929,158 @@ fn test_information_schema_cannot_be_modified() {
   // The views still work.
   let rows = query(&mut db, "SELECT schema_name FROM information_schema.schemata ORDER BY 1");
   assert_rows(&rows, &[&[Val::Text("default")], &[Val::Text("information_schema")]]);
+}
+
+// Creates the table `t (a INT, b TEXT)` with the values 0..n in `a`.
+// A few hundred rows are enough for the table to take many pages.
+fn setup_large_table(db: &mut Database, n: i32) {
+  let values: Vec<String> = (0..n).map(|i| format!("({}, 'value {}')", i, i)).collect();
+  query_txn_commit(db, &[
+    "CREATE TABLE t (a INT, b TEXT)",
+    &format!("INSERT INTO t VALUES {}", values.join(", ")),
+  ]);
+}
+
+#[test]
+fn test_delete_all_rows_multiple_pages() {
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  let rows = query(&mut db, "DELETE FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(3000)]]);
+  let rows = query(&mut db, "SELECT count(*) FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(0)]]);
+}
+
+#[test]
+fn test_delete_with_where_multiple_pages() {
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  // Deletes every other row, so that every page of the table changes.
+  let rows = query(&mut db, "DELETE FROM t WHERE a / 2 * 2 = a");
+  assert_rows(&rows, &[&[Val::BigInt(1500)]]);
+  let rows = query(&mut db, "SELECT a FROM t ORDER BY a");
+  let actual: Vec<i32> = rows.iter().map(|row| row.get_i32(0)).collect();
+  let expected: Vec<i32> = (0..3000).filter(|i| i % 2 == 1).collect();
+  assert_eq!(actual, expected);
+}
+
+#[test]
+fn test_insert_select_from_same_table_multiple_pages() {
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  let rows = query(&mut db, "INSERT INTO t SELECT a + 3000, b FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(3000)]]);
+  let rows = query(&mut db, "SELECT a FROM t ORDER BY a");
+  let actual: Vec<i32> = rows.iter().map(|row| row.get_i32(0)).collect();
+  assert_eq!(actual, (0..6000).collect::<Vec<i32>>());
+}
+
+#[test]
+fn test_insert_select_from_same_table_in_subquery_multiple_pages() {
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  let rows = query(
+    &mut db,
+    "INSERT INTO t SELECT q.a, q.b FROM (SELECT * FROM t) q WHERE q.a < 2000"
+  );
+  assert_rows(&rows, &[&[Val::BigInt(2000)]]);
+  let rows = query(&mut db, "SELECT count(*) FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(5000)]]);
+}
+
+#[test]
+fn test_select_is_not_affected_by_later_statements() {
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  let mut actual = db.with_transaction(|txn| {
+    // The rows are read after the table has been changed.
+    let result = txn.execute("SELECT a FROM t")?;
+    txn.execute("DELETE FROM t WHERE a < 2000")?;
+    txn.execute("INSERT INTO t VALUES (3000, 'new')")?;
+    result.rows.map(|row| row.map(|row| row.get_i32(0))).collect::<Res<Vec<i32>>>()
+  }).unwrap();
+  actual.sort();
+  assert_eq!(actual, (0..3000).collect::<Vec<i32>>());
+  let rows = query(&mut db, "SELECT count(*) FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(1001)]]);
+}
+
+#[test]
+fn test_insert_select_from_self_join_multiple_pages() {
+  let mut db = setup();
+  setup_large_table(&mut db, 400);
+  let rows = query(
+    &mut db,
+    "INSERT INTO t SELECT x.a + 400, y.b FROM t x JOIN t y ON x.a = y.a"
+  );
+  assert_rows(&rows, &[&[Val::BigInt(400)]]);
+  let rows = query(&mut db, "SELECT a FROM t ORDER BY a");
+  let actual: Vec<i32> = rows.iter().map(|row| row.get_i32(0)).collect();
+  assert_eq!(actual, (0..800).collect::<Vec<i32>>());
+}
+
+// Asserts that reading the rows returns an error, because the data has changed since.
+fn assert_result_not_valid(mut rows: RowIter, msg: &str) {
+  match rows.by_ref().collect::<Res<Vec<Row>>>() {
+    Ok(rows) => panic!("expected an error, got {} rows: {}", rows.len(), msg),
+    Err(err) => assert!(err.to_string().contains("no longer valid"), "{}: {}", msg, err),
+  }
+  // The error is returned once.
+  assert!(rows.next().is_none(), "{}", msg);
+}
+
+#[test]
+fn test_result_is_not_valid_after_changes_are_committed() {
+  // The table takes one page or many.
+  for n in [3, 3000] {
+    let mut db = setup();
+    setup_large_table(&mut db, n);
+    let result = db.with_transaction(|txn| {
+      let result = txn.execute("SELECT a FROM t")?;
+      txn.execute("INSERT INTO t VALUES (-1, 'new')")?;
+      Ok(result)
+    }).unwrap();
+    assert_result_not_valid(result.rows, &format!("{} rows", n));
+  }
+}
+
+#[test]
+fn test_result_is_not_valid_after_changes_are_rolled_back() {
+  for n in [3, 3000] {
+    let mut db = setup();
+    setup_large_table(&mut db, n);
+    let result = db.with_transaction(|txn| {
+      txn.execute("INSERT INTO t VALUES (-1, 'new')")?;
+      let result = txn.execute("SELECT a FROM t")?;
+      txn.rollback();
+      Ok(result)
+    }).unwrap();
+    assert_result_not_valid(result.rows, &format!("{} rows", n));
+  }
+}
+
+#[test]
+fn test_result_is_not_valid_after_changes_in_a_later_transaction() {
+  for n in [3, 3000] {
+    let mut db = setup();
+    setup_large_table(&mut db, n);
+    let mut result = db.with_transaction(|txn| txn.execute("SELECT a FROM t")).unwrap();
+    // Nothing has changed yet.
+    assert!(result.rows.next().unwrap().is_ok());
+    query(&mut db, "SELECT count(*) FROM t");
+    assert!(result.rows.next().unwrap().is_ok());
+
+    query(&mut db, "DELETE FROM t WHERE a = 0");
+    assert_result_not_valid(result.rows, &format!("{} rows", n));
+  }
+}
+
+#[test]
+fn test_result_is_valid_after_a_read_only_transaction() {
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  let result = db.with_transaction(|txn| txn.execute("SELECT a FROM t")).unwrap();
+  assert_eq!(result.rows.map(|row| row.unwrap()).count(), 3000);
 }
 
 //===========

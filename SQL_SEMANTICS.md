@@ -593,6 +593,28 @@ The join is a nested loop: the right side is read into memory once, and the resu
 
 ---
 
+## 19. Reading and Writing
+
+### 19.1 A statement sees the data as of its start
+
+A statement sees the data as it was when the statement started, including the changes of earlier statements in the same transaction. It never sees its own changes, which matches PostgreSQL.
+
+With a table `t` that contains 1, 2 and 3:
+
+| Statements | Result |
+|---|---|
+| `INSERT INTO t SELECT a + 10 FROM t` | Adds exactly 11, 12 and 13. The new rows are not read again. |
+| `DELETE FROM t WHERE a > 1` | Checks every original row once, and deletes 2 and 3. |
+| `DELETE FROM t`, then `SELECT a FROM t` in the same transaction | No rows. |
+
+### 19.2 Reading a result while the data changes
+
+The rows of a query can be read lazily, after other statements have been executed in the same transaction. The query still returns the data as of its start: if a `SELECT` is followed by a `DELETE`, and the rows of the `SELECT` are read after that, the result includes the deleted rows.
+
+A result is valid until changes are committed or rolled back, in the same transaction or in a later one. Reading more rows after that is a runtime error, because the data may no longer exist. A result of a read-only transaction can be read after the transaction, until the data changes. Results that are already computed when the query returns, such as the result of an `ORDER BY` or an aggregate query, are not affected.
+
+---
+
 ## Appendix: PostgreSQL Compatibility Notes
 
 tunadb follows PostgreSQL semantics with the following intentional differences:

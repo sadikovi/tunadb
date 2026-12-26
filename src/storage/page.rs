@@ -1385,6 +1385,17 @@ mod tests {
     }
 
     // Not used in tests.
+    // Tests do not change pages while iterating, so readers are not tracked.
+    fn open_read(&mut self) -> u64 {
+      0
+    }
+
+    fn close_read(&mut self, _reader: u64) {}
+
+    fn is_read_open(&self, _reader: u64) -> bool {
+      true
+    }
+
     fn commit(&mut self) -> HashMap<u32, u32> {
       unimplemented!()
     }

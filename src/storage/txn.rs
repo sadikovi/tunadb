@@ -409,7 +409,7 @@ impl Set {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::storage::cache::PageCache;
+  use crate::storage::cache::{NoPageCache, PageCache};
   use crate::storage::smgr::StorageManager;
 
   fn get_block_mngr() -> Rc<RefCell<dyn BlockManager>> {
@@ -983,6 +983,192 @@ mod tests {
           | max: [1, 1, 1, 1, 1, 1, 1, 1] trunc. len=128\n"
         )
       );
+    });
+  }
+
+  // Returns block managers to test reads that are interleaved with writes: a cache, a cache that is
+  // too small for the data so that pages are evicted, and no cache.
+  fn get_read_test_block_mngrs() -> Vec<Rc<RefCell<dyn BlockManager>>> {
+    let get_mngr = || StorageManager::builder().as_mem(0).with_page_size(256).build();
+    vec![
+      Rc::new(RefCell::new(PageCache::new(1 * 1024 * 1024, get_mngr()))),
+      Rc::new(RefCell::new(PageCache::new(16 * 256, get_mngr()))),
+      Rc::new(RefCell::new(NoPageCache::new(get_mngr()))),
+    ]
+  }
+
+  // Every 10th value is large and is stored in overflow pages.
+  fn read_test_value(i: u32) -> Vec<u8> {
+    vec![i as u8; if i % 10 == 0 { 1000 } else { 4 }]
+  }
+
+  fn read_test_put(set: &mut Set, range: std::ops::Range<u32>) {
+    for i in range {
+      set.put(&i.to_be_bytes(), &read_test_value(i));
+    }
+  }
+
+  // Asserts that the iterator returns the keys and values of the range.
+  fn assert_read_test_iter(iter: &mut btree::BTreeIter, range: std::ops::Range<u32>) {
+    for i in range {
+      let expected = Some((i.to_be_bytes().to_vec(), read_test_value(i)));
+      assert_eq!(iter.next(), expected, "key {}", i);
+    }
+    assert_eq!(iter.next(), None);
+  }
+
+  #[test]
+  fn test_txn_list_is_a_snapshot() {
+    // The data is either committed or written by the same transaction.
+    for is_committed in [true, false] {
+      for cache in get_read_test_block_mngrs() {
+        if is_committed {
+          with_txn(cache.clone(), |txn| {
+            read_test_put(&mut create_set(&txn, b"table").unwrap(), 0..500);
+            txn.borrow_mut().commit();
+          });
+        }
+
+        with_txn(cache.clone(), |txn| {
+          let mut set = if is_committed {
+            get_set(&txn, b"table").unwrap()
+          } else {
+            let mut set = create_set(&txn, b"table").unwrap();
+            read_test_put(&mut set, 0..500);
+            set
+          };
+
+          // Delete each key right after it is returned, and add new ones.
+          let mut iter1 = set.list(None, None);
+          for i in 0..250u32 {
+            assert_eq!(iter1.next(), Some((i.to_be_bytes().to_vec(), read_test_value(i))));
+            set.del(&i.to_be_bytes());
+            read_test_put(&mut set, 500 + i..501 + i);
+          }
+
+          // An iterator that is created later has its own snapshot.
+          let mut iter2 = set.list(None, None);
+          set.truncate();
+          assert_eq!(set.list(None, None).next(), None);
+
+          assert_read_test_iter(&mut iter1, 250..500);
+          drop(iter1);
+          assert_read_test_iter(&mut iter2, 250..750);
+          drop(iter2);
+
+          read_test_put(&mut set, 0..500);
+          txn.borrow_mut().commit();
+        });
+
+        with_txn(cache.clone(), |txn| {
+          let mut set = get_set(&txn, b"table").unwrap();
+          assert_read_test_iter(&mut set.list(None, None), 0..500);
+        });
+      }
+    }
+  }
+
+  #[test]
+  fn test_txn_list_does_not_leak_pages() {
+    // Deleting while iterating must leave as many pages in use as deleting without an iterator,
+    // including when the iterator is still open at the end of the transaction.
+    #[derive(Clone, Copy, Debug)]
+    enum Reader { None, Closed, OpenAtEnd }
+
+    for is_commit in [true, false] {
+      let mut expected: Vec<usize> = Vec::new();
+      for reader in [Reader::None, Reader::Closed, Reader::OpenAtEnd] {
+        for (i, cache) in get_read_test_block_mngrs().into_iter().enumerate() {
+          with_txn(cache.clone(), |txn| {
+            read_test_put(&mut create_set(&txn, b"table").unwrap(), 0..500);
+            txn.borrow_mut().commit();
+          });
+
+          with_txn(cache.clone(), |txn| {
+            let mut set = get_set(&txn, b"table").unwrap();
+            let iter = match reader {
+              Reader::None => None,
+              _ => Some(set.list(None, None)),
+            };
+            for i in 0..400u32 {
+              set.del(&i.to_be_bytes());
+            }
+            let finish = || if is_commit {
+              txn.borrow_mut().commit()
+            } else {
+              txn.borrow_mut().rollback()
+            };
+            match reader {
+              Reader::OpenAtEnd => { finish(); drop(iter); },
+              _ => { drop(iter); finish(); },
+            }
+          });
+
+          with_txn(cache.clone(), |txn| {
+            let mut set = get_set(&txn, b"table").unwrap();
+            let start = if is_commit { 400 } else { 0 };
+            assert_read_test_iter(&mut set.list(None, None), start..500);
+          });
+
+          let mngr = cache.borrow();
+          let num_used = mngr.get_mngr().num_pages() - mngr.get_mngr().num_free_pages();
+          match reader {
+            Reader::None => expected.push(num_used),
+            _ => assert_eq!(num_used, expected[i], "{:?}, commit: {}", reader, is_commit),
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn test_txn_list_is_valid_until_changes_are_finalised() {
+    for is_commit in [true, false] {
+      for cache in get_read_test_block_mngrs() {
+        with_txn(cache.clone(), |txn| {
+          read_test_put(&mut create_set(&txn, b"table").unwrap(), 0..100);
+          txn.borrow_mut().commit();
+        });
+
+        // A read-only transaction does not change any pages.
+        let iter = RefCell::new(None);
+        with_txn(cache.clone(), |txn| {
+          let mut set = get_set(&txn, b"table").unwrap();
+          *iter.borrow_mut() = Some((set.list(None, None), set.list(None, None)));
+          txn.borrow_mut().commit();
+        });
+        let (mut iter, mut finished) = iter.into_inner().unwrap();
+        assert_read_test_iter(&mut finished, 0..100);
+        assert!(iter.is_valid());
+        assert!(iter.next().is_some());
+
+        with_txn(cache.clone(), |txn| {
+          let mut set = get_set(&txn, b"table").unwrap();
+          read_test_put(&mut set, 100..200);
+          assert!(iter.is_valid());
+          if is_commit {
+            txn.borrow_mut().commit();
+          } else {
+            txn.borrow_mut().rollback();
+          }
+          assert!(!iter.is_valid());
+          // There is nothing left to read.
+          assert!(finished.is_valid());
+        });
+        assert_eq!(finished.next(), None);
+      }
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "Iterator is used after commit or rollback of changes")]
+  fn test_txn_list_panics_when_not_valid() {
+    with_txn(get_block_mngr(), |txn| {
+      let mut set = create_set(&txn, b"table").unwrap();
+      read_test_put(&mut set, 0..100);
+      let mut iter = set.list(None, None);
+      txn.borrow_mut().commit();
+      iter.next();
     });
   }
 }

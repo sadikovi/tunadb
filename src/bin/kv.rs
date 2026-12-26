@@ -161,6 +161,9 @@ fn exec_cmd(curr_db: &mut db::DB, cmd: Cmd) -> Result<bool, String> {
       println!("      cache hits: {}", block_stats.cache_num_hits);
       println!("    cache misses: {}", block_stats.cache_num_misses);
       println!(" cache hit ratio: {:.2}%", block_stats.cache_hit_pcnt());
+      println!("    open readers: {}", block_stats.num_open_readers);
+      println!("  deferred pages: {}", block_stats.num_deferred_pages);
+      println!("   tracked pages: {}", block_stats.num_tracked_pages);
     },
     Cmd::DebugTable => {
       let info = with_table(curr_db, |table| {

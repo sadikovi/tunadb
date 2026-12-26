@@ -381,6 +381,11 @@ fn recur_drop(root: u32, mngr: &mut dyn BlockManager, page: &mut [u8]) {
 // B+ tree iterator for range scans,
 // allows to specify start and end keys to return a subset of keys.
 //
+// The iterator returns the keys and values that were in the tree when it was created. It is safe to
+// modify the tree while iterating, the pages that the iterator needs are kept until it is dropped.
+// Commit or rollback of a transaction that made changes invalidates the iterator, because its pages
+// may have been freed and used again. Reading from it after that panics, see `is_valid()`.
+//
 // The current implementation simply traverses the entire tree including internal nodes.
 // TODO: improve range scans.
 pub struct BTreeIter {
@@ -390,6 +395,7 @@ pub struct BTreeIter {
   mngr: Rc<RefCell<dyn BlockManager>>,
   page: Vec<u8>, // temporary buffer to load pages
   pos: usize, // position in the current leaf node
+  reader: u64, // id of the reader in the block manager
 }
 
 impl BTreeIter {
@@ -402,6 +408,7 @@ impl BTreeIter {
     mngr: Rc<RefCell<dyn BlockManager>>
   ) -> Self {
     let mut stack = Vec::new();
+    let reader = mngr.borrow_mut().open_read();
     let (page, pos) = {
       let mngr_mut = &mut *mngr.borrow_mut();
       let mut page = vec![0u8; mngr_mut.page_size()];
@@ -428,7 +435,20 @@ impl BTreeIter {
       }
     };
 
-    Self { root, stack, end_key: end_key.map(|key| key.to_vec()), mngr, page, pos }
+    Self { root, stack, end_key: end_key.map(|key| key.to_vec()), mngr, page, pos, reader }
+  }
+
+  // Returns true if `next()` can be called: the iterator has not been invalidated by commit or
+  // rollback, or it has already returned all of the keys.
+  #[inline]
+  pub fn is_valid(&self) -> bool {
+    self.root == INVALID_PAGE_ID || self.mngr.borrow().is_read_open(self.reader)
+  }
+}
+
+impl Drop for BTreeIter {
+  fn drop(&mut self) {
+    self.mngr.borrow_mut().close_read(self.reader);
   }
 }
 
@@ -436,6 +456,7 @@ impl Iterator for BTreeIter {
   type Item = (Vec<u8>, Vec<u8>);
 
   fn next(&mut self) -> Option<Self::Item> {
+    assert!(self.is_valid(), "Iterator is used after commit or rollback of changes");
     let mngr_mut = &mut *self.mngr.borrow_mut();
     while self.root != INVALID_PAGE_ID {
       if self.pos < pg::num_slots(&self.page) {
