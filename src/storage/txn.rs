@@ -1171,4 +1171,73 @@ mod tests {
       iter.next();
     });
   }
+
+  #[test]
+  fn test_txn_rollback_after_storage_is_truncated() {
+    for cache in get_read_test_block_mngrs() {
+      with_txn(cache.clone(), |txn| {
+        read_test_put(&mut create_set(&txn, b"table").unwrap(), 0..500);
+        txn.borrow_mut().commit();
+      });
+      let num_pages = cache.borrow().stats().num_pages;
+
+      // The pages can be used again only after commit, so the first transaction still writes the
+      // root page at the end of the storage. The second one moves it, and the storage is truncated.
+      for _ in 0..2 {
+        with_txn(cache.clone(), |txn| {
+          let mut set = get_set(&txn, b"table").unwrap();
+          set.put(&[1], &[1]);
+          set.truncate();
+          txn.borrow_mut().commit();
+        });
+      }
+      assert!(cache.borrow().stats().num_pages < num_pages);
+
+      // Rollback must not restore the pages of the previous transaction.
+      with_txn(cache.clone(), |txn| {
+        read_test_put(&mut get_set(&txn, b"table").unwrap(), 0..10);
+        txn.borrow_mut().rollback();
+      });
+      with_txn(cache.clone(), |txn| {
+        let mut set = get_set(&txn, b"table").unwrap();
+        assert_read_test_iter(&mut set.list(None, None), 0..0);
+      });
+    }
+  }
+
+  #[test]
+  fn test_txn_rollback_does_not_leak_pages_freed_by_previous_transactions() {
+    for cache in get_read_test_block_mngrs() {
+      with_txn(cache.clone(), |txn| {
+        read_test_put(&mut create_set(&txn, b"table").unwrap(), 0..500);
+        txn.borrow_mut().commit();
+      });
+      // Free many pages, the ones at the start of the storage stay available for reuse.
+      with_txn(cache.clone(), |txn| {
+        let mut set = get_set(&txn, b"table").unwrap();
+        for i in 0..400u32 {
+          set.del(&i.to_be_bytes());
+        }
+        txn.borrow_mut().commit();
+      });
+
+      let num_used = || {
+        let stats = cache.borrow().stats();
+        stats.num_pages - stats.num_free_pages
+      };
+      let expected = num_used();
+      // Every rollback must return the storage to the same state.
+      for _ in 0..3 {
+        with_txn(cache.clone(), |txn| {
+          read_test_put(&mut get_set(&txn, b"table").unwrap(), 0..400);
+          txn.borrow_mut().rollback();
+        });
+        assert_eq!(num_used(), expected);
+      }
+      with_txn(cache.clone(), |txn| {
+        let mut set = get_set(&txn, b"table").unwrap();
+        assert_read_test_iter(&mut set.list(None, None), 400..500);
+      });
+    }
+  }
 }

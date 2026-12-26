@@ -91,7 +91,7 @@ pub struct PageCache {
   offset_map: HashMap<u32, PageInfo>, // maps page ids to offsets in the buf
   lru: LruCache<u32>, // LRU cache for page ids
   free_offsets: Vec<usize>, // stack of free offsets
-  freed_pids: Vec<u32>, // list of freed physical pages, needed for rollback
+  freed_pids: Vec<u32>, // physical pages freed since the last commit or rollback, for rollback
   tracker: PageTracker, // defers freeing of pages that are still being read
   num_cache_hits: usize, // metric
   num_cache_misses: usize, // metric
@@ -453,6 +453,10 @@ impl BlockManager for PageCache {
       }
     }
 
+    // The changes cannot be rolled back anymore. The freed pages will be used again or truncated,
+    // so the next rollback must not restore them.
+    self.freed_pids.clear();
+
     // Return the mapping of vid -> pid so root pages can be resolved.
     vid_to_pid
   }
@@ -496,7 +500,7 @@ impl BlockManager for PageCache {
     // Reinstall all of the freed physical pages to reconstruct the previous state.
     // TODO: maybe we should consider not removing pages from the cache so they stay in the cache
     // after rollback.
-    for &pid in &self.freed_pids {
+    for pid in self.freed_pids.drain(..) {
       self.mngr.restore_from_free(pid);
     }
   }
