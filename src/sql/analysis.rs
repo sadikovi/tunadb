@@ -4,6 +4,7 @@ use crate::common::error::{Error, Res};
 use crate::sql::catalog;
 use crate::sql::plan::{
   AggregateKind,
+  BinaryOp,
   DEFAULT_SUBQUERY_NAME,
   Expression,
   ExpressionContext,
@@ -73,14 +74,11 @@ fn assert_unique_fields(fields: &Fields) -> Res<()> {
 }
 
 // Resolves types for a binary comparison by casting one operand to match the other when possible.
-fn resolve_types_for_binary_comparison<F>(
+fn resolve_types_for_binary_comparison(
+  op: BinaryOp,
   left: &Rc<Expression>,
   right: &Rc<Expression>,
-  make: F,
-) -> Res<Option<Expression>>
-where
-  F: FnOnce(Rc<Expression>, Rc<Expression>) -> Expression,
-{
+) -> Res<Option<Expression>> {
   let left_tpe = left.data_type()?;
   let right_tpe = right.data_type()?;
 
@@ -89,7 +87,8 @@ where
   } else if can_numeric_and_null_upcast(&left_tpe, &right_tpe) {
     Ok(
       Some(
-        make(
+        Expression::Binary(
+          op,
           Rc::new(Expression::Cast(left.clone(), Rc::new(right_tpe))),
           right.clone(),
         )
@@ -98,7 +97,8 @@ where
   } else if can_numeric_and_null_upcast(&right_tpe, &left_tpe) {
     Ok(
       Some(
-        make(
+        Expression::Binary(
+          op,
           left.clone(),
           Rc::new(Expression::Cast(right.clone(), Rc::new(left_tpe))),
         )
@@ -120,14 +120,11 @@ where
 }
 
 // Resolves types for binary arithmetic by casting operands to the promoted type when needed.
-fn resolve_types_for_binary_arithmetic<F>(
+fn resolve_types_for_binary_arithmetic(
+  op: BinaryOp,
   left: &Rc<Expression>,
   right: &Rc<Expression>,
-  make: F,
-) -> Res<Option<Expression>>
-where
-  F: FnOnce(Rc<Expression>, Rc<Expression>) -> Expression,
-{
+) -> Res<Option<Expression>> {
   let ltpe = left.data_type()?;
   let rtpe = right.data_type()?;
 
@@ -167,7 +164,26 @@ where
     Rc::new(Expression::Cast(right.clone(), Rc::new(result_tpe)))
   };
 
-  Ok(Some(make(new_left, new_right)))
+  Ok(Some(Expression::Binary(op, new_left, new_right)))
+}
+
+// Checks that both operands of a binary operator have the type that it requires.
+fn assert_operand_types(
+  op: BinaryOp,
+  left: &Expression,
+  right: &Expression,
+  expected: Type,
+) -> Res<()> {
+  let left_tpe = left.data_type()?;
+  let right_tpe = right.data_type()?;
+  if left_tpe != expected || right_tpe != expected {
+    return Err(
+      Error::SQLAnalysisExpressionError(
+        format!("{:?} requires {} operands, got {} and {}", op, expected, left_tpe, right_tpe)
+      )
+    );
+  }
+  Ok(())
 }
 
 // Returns the widest type of two values that must share one type, e.g. the branches of a CASE
@@ -287,21 +303,23 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
       },
       ExpressionRule::ResolveTypes => {
         match expr {
-          Expression::Add(ref left, ref right) => {
-            resolve_types_for_binary_arithmetic(left, right, Expression::Add)
-          },
           Expression::Alias(_, _) => Ok(None),
-          Expression::And(ref left, ref right) => {
-            let left_tpe = left.data_type()?;
-            let right_tpe = right.data_type()?;
-            if left_tpe != Type::BOOL || right_tpe != Type::BOOL {
-              Err(
-                Error::SQLAnalysisExpressionError(
-                  format!("And requires BOOL operands, got {} and {}", left_tpe, right_tpe)
-                )
-              )
-            } else {
-              Ok(None)
+          Expression::Binary(op, ref left, ref right) => {
+            match op {
+              BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
+                resolve_types_for_binary_arithmetic(*op, left, right)
+              },
+              BinaryOp::Equals | BinaryOp::NotEquals |
+              BinaryOp::LessThan | BinaryOp::LessThanEquals |
+              BinaryOp::GreaterThan | BinaryOp::GreaterThanEquals => {
+                resolve_types_for_binary_comparison(*op, left, right)
+              },
+              BinaryOp::And | BinaryOp::Or => {
+                assert_operand_types(*op, left, right, Type::BOOL).map(|_| None)
+              },
+              BinaryOp::Concat => {
+                assert_operand_types(*op, left, right, Type::TEXT).map(|_| None)
+              },
             }
           },
           Expression::CaseWhen(ref pairs, ref else_expr) => {
@@ -319,33 +337,8 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
               Ok(None)
             }
           },
-          Expression::Concat(ref left, ref right) => {
-            let left_tpe = left.data_type()?;
-            let right_tpe = right.data_type()?;
-            if left_tpe != Type::TEXT || right_tpe != Type::TEXT {
-              Err(
-                Error::SQLAnalysisExpressionError(
-                  format!("Concat requires TEXT operands, got {} and {}", left_tpe, right_tpe)
-                )
-              )
-            } else {
-              Ok(None)
-            }
-          },
           Expression::ColumnRef(_, _, _, _) => Ok(None),
           Expression::InputRef(_, _, _, _) => Ok(None),
-          Expression::Divide(ref left, ref right) => {
-            resolve_types_for_binary_arithmetic(left, right, Expression::Divide)
-          }
-          Expression::Equals(ref left, ref right) => {
-            resolve_types_for_binary_comparison(left, right, Expression::Equals)
-          },
-          Expression::GreaterThan(ref left, ref right) => {
-            resolve_types_for_binary_comparison(left, right, Expression::GreaterThan)
-          },
-          Expression::GreaterThanEquals(ref left, ref right) => {
-            resolve_types_for_binary_comparison(left, right, Expression::GreaterThanEquals)
-          }
           Expression::AggregateFunction(ref kind, ref arg) => {
             // Reports an argument type that the function does not accept.
             match arg {
@@ -364,21 +357,12 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
           },
           Expression::IsNull(_) => Ok(None),
           Expression::IsNotNull(_) => Ok(None),
-          Expression::LessThan(ref left, ref right) => {
-            resolve_types_for_binary_comparison(left, right, Expression::LessThan)
-          }
-          Expression::LessThanEquals(ref left, ref right) => {
-            resolve_types_for_binary_comparison(left, right, Expression::LessThanEquals)
-          }
           Expression::LiteralBool(_) => Ok(None),
           Expression::LiteralInt(_) => Ok(None),
           Expression::LiteralBigInt(_) => Ok(None),
           Expression::LiteralFloat(_) => Ok(None),
           Expression::LiteralDouble(_) => Ok(None),
           Expression::LiteralString(_) => Ok(None),
-          Expression::Multiply(ref left, ref right) => {
-            resolve_types_for_binary_arithmetic(left, right, Expression::Multiply)
-          }
           Expression::Not(ref child) => {
             let tpe = child.data_type()?;
             if tpe != Type::BOOL {
@@ -395,30 +379,11 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
               Ok(None)
             }
           },
-          Expression::NotEquals(ref left, ref right) => {
-            resolve_types_for_binary_comparison(left, right, Expression::NotEquals)
-          }
           Expression::Null => Ok(None),
-          Expression::Or(ref left, ref right) => {
-            let left_tpe = left.data_type()?;
-            let right_tpe = right.data_type()?;
-            if left_tpe != Type::BOOL || right_tpe != Type::BOOL {
-              Err(
-                Error::SQLAnalysisExpressionError(
-                  format!("Or requires BOOL operands, got {} and {}", left_tpe, right_tpe)
-                )
-              )
-            } else {
-              Ok(None)
-            }
-          },
           Expression::Star(_) => {
             // Should never happen, all stars must be resolved before this step runs.
             Err(Error::SQLAnalysisExpressionError(format!("Star is unresolved")))
           },
-          Expression::Subtract(ref left, ref right) => {
-            resolve_types_for_binary_arithmetic(left, right, Expression::Subtract)
-          }
           Expression::UnaryPlus(ref child) |
           Expression::UnaryMinus(ref child) => {
             let tpe = child.data_type()?;
@@ -896,7 +861,8 @@ fn analysis_expand_unresolved(
         Rc::new(catalog::INFORMATION_SCHEMA_RELATIONS.to_string()),
         None,
       ));
-      let filter_expr = Rc::new(Expression::Equals(
+      let filter_expr = Rc::new(Expression::Binary(
+        BinaryOp::Equals,
         Rc::new(Expression::Identifier(
           Rc::new(Vec::new()),
           Rc::new(catalog::INFORMATION_SCHEMA_RELATIONS_RELATION_SCHEMA.to_string()),
@@ -915,21 +881,23 @@ fn analysis_expand_unresolved(
         Rc::new(catalog::INFORMATION_SCHEMA_COLUMNS.to_string()),
         None,
       ));
-      let schema_filter = Rc::new(Expression::Equals(
+      let schema_filter = Rc::new(Expression::Binary(
+        BinaryOp::Equals,
         Rc::new(Expression::Identifier(
           Rc::new(Vec::new()),
           Rc::new(catalog::INFORMATION_SCHEMA_COLUMNS_TABLE_SCHEMA.to_string()),
         )),
         Rc::new(Expression::LiteralString(schema)),
       ));
-      let table_filter = Rc::new(Expression::Equals(
+      let table_filter = Rc::new(Expression::Binary(
+        BinaryOp::Equals,
         Rc::new(Expression::Identifier(
           Rc::new(Vec::new()),
           Rc::new(catalog::INFORMATION_SCHEMA_COLUMNS_TABLE_NAME.to_string()),
         )),
         Rc::new(Expression::LiteralString(table_name.clone())),
       ));
-      let filter = Rc::new(Expression::And(schema_filter, table_filter));
+      let filter = Rc::new(Expression::Binary(BinaryOp::And, schema_filter, table_filter));
       let filtered = Rc::new(LogicalPlan::UnresolvedFilter(filter, scan));
       Ok(Some(LogicalPlan::UnresolvedProject(star, filtered)))
     },
@@ -2112,7 +2080,7 @@ mod tests {
           LogicalPlan::UnresolvedFilter(filter_expr, scan) => {
             // Filter is on relation_schema = current_schema.
             match filter_expr.as_ref() {
-              Expression::Equals(left, right) => {
+              Expression::Binary(BinaryOp::Equals, left, right) => {
                 assert!(
                   matches!(
                     left.as_ref(),
@@ -2215,7 +2183,7 @@ mod tests {
             assert!(
               matches!(
                 filter_expr.as_ref(),
-                Expression::Equals(_, right) if matches!(
+                Expression::Binary(BinaryOp::Equals, _, right) if matches!(
                   right.as_ref(),
                   Expression::LiteralString(s) if s.as_str() == "default"
                 )
@@ -2521,7 +2489,7 @@ mod tests {
           LogicalPlan::Sort(keys, _) => {
             assert_eq!(keys.len(), 2);
             // The alias is dropped, the expression is evaluated against the table's rows.
-            assert!(matches!(keys[0].expr.as_ref(), Expression::Add(_, _)));
+            assert!(matches!(keys[0].expr.as_ref(), Expression::Binary(BinaryOp::Add, _, _)));
             assert!(matches!(keys[1].expr.as_ref(), Expression::ColumnRef(_, _, _, 1)));
           },
           other => panic!("expected Sort, got {:?}", other),
@@ -2757,7 +2725,7 @@ mod tests {
   fn test_analyse_join_condition_types_are_resolved() {
     // t.a is INT and w.l is BIGINT: the INT side is widened.
     match join_condition("select * from t join w on t.a = w.l") {
-      Expression::Equals(left, right) => {
+      Expression::Binary(BinaryOp::Equals, left, right) => {
         assert!(
           matches!(left.as_ref(), Expression::Cast(_, tpe) if **tpe == Type::BIGINT),
           "{:?}",
@@ -3428,7 +3396,7 @@ mod tests {
             LogicalPlan::Filter(condition, aggregate) => {
               assert!(matches!(
                 condition.as_ref(),
-                Expression::GreaterThan(left, _)
+                Expression::Binary(BinaryOp::GreaterThan, left, _)
                   if matches!(left.as_ref(), Expression::InputRef(1, _, _, _))
               ));
               assert!(matches!(aggregate.as_ref(), LogicalPlan::Aggregate(_, _, _)));

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 use crate::common::error::{Error, Res};
-use crate::sql::plan::{Expression, JoinType, LogicalPlan, SortKey};
+use crate::sql::plan::{BinaryOp, Expression, JoinType, LogicalPlan, SortKey};
 use crate::sql::scanner::{Scanner, Token, TokenType};
 use crate::sql::types::{Field, Fields, Type};
 
@@ -349,10 +349,10 @@ impl<'a> Parser<'a> {
     loop {
       if self.matches(TokenType::STAR)? {
         let right = self.unary()?;
-        expr = Expression::Multiply(Rc::new(expr), Rc::new(right));
+        expr = Expression::binary(BinaryOp::Multiply, expr, right);
       } else if self.matches(TokenType::SLASH)? {
         let right = self.unary()?;
-        expr = Expression::Divide(Rc::new(expr), Rc::new(right));
+        expr = Expression::binary(BinaryOp::Divide, expr, right);
       } else {
         break;
       }
@@ -368,10 +368,10 @@ impl<'a> Parser<'a> {
     loop {
       if self.matches(TokenType::PLUS)? {
         let right = self.multiplication()?;
-        expr = Expression::Add(Rc::new(expr), Rc::new(right));
+        expr = Expression::binary(BinaryOp::Add, expr, right);
       } else if self.matches(TokenType::MINUS)? {
         let right = self.multiplication()?;
-        expr = Expression::Subtract(Rc::new(expr), Rc::new(right));
+        expr = Expression::binary(BinaryOp::Subtract, expr, right);
       } else {
         break;
       }
@@ -386,22 +386,22 @@ impl<'a> Parser<'a> {
 
     if self.matches(TokenType::EQUALS)? {
       let right = self.concatenation()?;
-      Ok(Expression::Equals(Rc::new(left), Rc::new(right)))
+      Ok(Expression::binary(BinaryOp::Equals, left, right))
     } else if self.matches(TokenType::NOT_EQUALS)? {
       let right = self.concatenation()?;
-      Ok(Expression::NotEquals(Rc::new(left), Rc::new(right)))
+      Ok(Expression::binary(BinaryOp::NotEquals, left, right))
     } else if self.matches(TokenType::GREATER_THAN)? {
       let right = self.concatenation()?;
-      Ok(Expression::GreaterThan(Rc::new(left), Rc::new(right)))
+      Ok(Expression::binary(BinaryOp::GreaterThan, left, right))
     } else if self.matches(TokenType::GREATER_THAN_EQUALS)? {
       let right = self.concatenation()?;
-      Ok(Expression::GreaterThanEquals(Rc::new(left), Rc::new(right)))
+      Ok(Expression::binary(BinaryOp::GreaterThanEquals, left, right))
     } else if self.matches(TokenType::LESS_THAN)? {
       let right = self.concatenation()?;
-      Ok(Expression::LessThan(Rc::new(left), Rc::new(right)))
+      Ok(Expression::binary(BinaryOp::LessThan, left, right))
     } else if self.matches(TokenType::LESS_THAN_EQUALS)? {
       let right = self.concatenation()?;
-      Ok(Expression::LessThanEquals(Rc::new(left), Rc::new(right)))
+      Ok(Expression::binary(BinaryOp::LessThanEquals, left, right))
     } else if self.matches(TokenType::IS)? {
       if self.matches(TokenType::NOT)? {
         self.consume(TokenType::NULL, "Expected NULL after IS NOT")?;
@@ -423,7 +423,7 @@ impl<'a> Parser<'a> {
     let mut expr = self.addition()?;
     while self.matches(TokenType::VERTICAL_DOUBLE)? {
       let right = self.addition()?;
-      expr = Expression::Concat(Rc::new(expr), Rc::new(right));
+      expr = Expression::binary(BinaryOp::Concat, expr, right);
     }
     Ok(expr)
   }
@@ -434,7 +434,7 @@ impl<'a> Parser<'a> {
 
     while self.matches(TokenType::AND)? {
       let right = self.logical_not()?;
-      expr = Expression::And(Rc::new(expr), Rc::new(right));
+      expr = Expression::binary(BinaryOp::And, expr, right);
     }
 
     Ok(expr)
@@ -458,7 +458,7 @@ impl<'a> Parser<'a> {
 
     while self.matches(TokenType::OR)? {
       let right = self.logical_and()?;
-      expr = Expression::Or(Rc::new(expr), Rc::new(right));
+      expr = Expression::binary(BinaryOp::Or, expr, right);
     }
 
     Ok(expr)

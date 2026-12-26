@@ -272,30 +272,63 @@ impl ExpressionContext {
   }
 }
 
+// Operators with two operands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinaryOp {
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Equals,
+  NotEquals,
+  LessThan,
+  LessThanEquals,
+  GreaterThan,
+  GreaterThanEquals,
+  And,
+  Or,
+  Concat,
+}
+
+impl BinaryOp {
+  // Returns the symbol of the operator in the plan output.
+  pub fn symbol(&self) -> &'static str {
+    match self {
+      BinaryOp::Add => "+",
+      BinaryOp::Subtract => "-",
+      BinaryOp::Multiply => "x",
+      BinaryOp::Divide => "/",
+      BinaryOp::Equals => "=",
+      BinaryOp::NotEquals => "<>",
+      BinaryOp::LessThan => "<",
+      BinaryOp::LessThanEquals => "<=",
+      BinaryOp::GreaterThan => ">",
+      BinaryOp::GreaterThanEquals => ">=",
+      BinaryOp::And => "and",
+      BinaryOp::Or => "or",
+      BinaryOp::Concat => "||",
+    }
+  }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
-  Add(Rc<Expression>, Rc<Expression>),
   // Resolved aggregate function, e.g. `sum(a)`. The argument is None for `COUNT(*)`, so it is
   // never a Star.
   AggregateFunction(AggregateKind, Option<Rc<Expression>>),
   Alias(Rc<Expression>, Rc<String> /* alias name */),
-  And(Rc<Expression>, Rc<Expression>),
+  Binary(BinaryOp, Rc<Expression> /* left */, Rc<Expression> /* right */),
   CaseWhen(
     Rc<Vec<(Rc<Expression>, Rc<Expression>)>> /* (when, then) pairs */,
     Option<Rc<Expression>> /* else expression */,
   ),
   Cast(Rc<Expression>, Rc<Type>),
-  Concat(Rc<Expression>, Rc<Expression>),
   ColumnRef(
     Rc<SchemaInfo> /* schema info */,
     Rc<RelationInfo> /* table info */,
     Option<Rc<String>> /* alias */,
     usize /* column index */,
   ),
-  Divide(Rc<Expression>, Rc<Expression>),
-  Equals(Rc<Expression>, Rc<Expression>),
-  GreaterThan(Rc<Expression>, Rc<Expression>),
-  GreaterThanEquals(Rc<Expression>, Rc<Expression>),
   // Unresolved function call, e.g. `count(*)`. `COUNT(*)` has a single `Star` argument.
   Function(Rc<String> /* normalised function name */, Rc<Vec<Expression>> /* arguments */),
   Identifier(Rc<Vec<String>> /* identifier parts/origin */, Rc<String> /* name */),
@@ -311,61 +344,48 @@ pub enum Expression {
   ),
   IsNull(Rc<Expression>),
   IsNotNull(Rc<Expression>),
-  LessThan(Rc<Expression>, Rc<Expression>),
-  LessThanEquals(Rc<Expression>, Rc<Expression>),
   LiteralBool(bool),
   LiteralInt(i32),
   LiteralBigInt(i64),
   LiteralFloat(f32),
   LiteralDouble(f64),
   LiteralString(Rc<String> /* string value */),
-  Multiply(Rc<Expression>, Rc<Expression>),
   Not(Rc<Expression>),
-  NotEquals(Rc<Expression>, Rc<Expression>),
   Null,
-  Or(Rc<Expression>, Rc<Expression>),
   Star(Rc<Vec<String>> /* identifier parts/origin */),
-  Subtract(Rc<Expression>, Rc<Expression>),
   UnaryPlus(Rc<Expression>),
   UnaryMinus(Rc<Expression>),
 }
 
 impl Expression {
+  // Creates an expression for a binary operator.
+  pub fn binary(op: BinaryOp, left: Expression, right: Expression) -> Expression {
+    Expression::Binary(op, Rc::new(left), Rc::new(right))
+  }
+
   // Returns expression name.
   pub fn name(&self) -> &str {
     match self {
-      Expression::Add(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::AggregateFunction(ref kind, _) => kind.name(),
       Expression::Alias(_, ref name) => name,
-      Expression::And(_, _) => DEFAULT_EXPRESSION_NAME,
+      Expression::Binary(_, _, _) => DEFAULT_EXPRESSION_NAME,
       Expression::CaseWhen(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::Cast(_, _) => DEFAULT_EXPRESSION_NAME,
-      Expression::Concat(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::ColumnRef(_, ref table_info, _, ref idx) => table_info.field_at(*idx).name(),
-      Expression::Divide(_, _) => DEFAULT_EXPRESSION_NAME,
-      Expression::Equals(_, _) => DEFAULT_EXPRESSION_NAME,
-      Expression::GreaterThan(_, _) => DEFAULT_EXPRESSION_NAME,
-      Expression::GreaterThanEquals(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::Function(ref name, _) => name,
       Expression::Identifier(_, ref name) => name,
       Expression::InputRef(_, ref name, _, _) => name,
       Expression::IsNull(_) => DEFAULT_EXPRESSION_NAME,
       Expression::IsNotNull(_) => DEFAULT_EXPRESSION_NAME,
-      Expression::LessThan(_, _) => DEFAULT_EXPRESSION_NAME,
-      Expression::LessThanEquals(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::LiteralBool(_) => DEFAULT_EXPRESSION_NAME,
       Expression::LiteralInt(_) => DEFAULT_EXPRESSION_NAME,
       Expression::LiteralBigInt(_) => DEFAULT_EXPRESSION_NAME,
       Expression::LiteralFloat(_) => DEFAULT_EXPRESSION_NAME,
       Expression::LiteralDouble(_) => DEFAULT_EXPRESSION_NAME,
       Expression::LiteralString(_) => DEFAULT_EXPRESSION_NAME,
-      Expression::Multiply(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::Not(_) => DEFAULT_EXPRESSION_NAME,
-      Expression::NotEquals(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::Null => DEFAULT_EXPRESSION_NAME,
-      Expression::Or(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::Star(_) => DEFAULT_EXPRESSION_NAME,
-      Expression::Subtract(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::UnaryPlus(_) => DEFAULT_EXPRESSION_NAME,
       Expression::UnaryMinus(_) => DEFAULT_EXPRESSION_NAME,
     }
@@ -382,9 +402,6 @@ impl Expression {
   // Returns expression data type or promoted data type.
   pub fn data_type(&self) -> Res<Type> {
     match self {
-      Expression::Add(ref left, ref right) => {
-        promote_arithmetic_type(&left.data_type()?, &right.data_type()?)
-      },
       Expression::AggregateFunction(ref kind, ref arg) => {
         match arg {
           Some(arg) => kind.result_type(Some(&arg.data_type()?)),
@@ -392,7 +409,18 @@ impl Expression {
         }
       },
       Expression::Alias(ref child, _) => child.data_type(),
-      Expression::And(_, _) => Ok(Type::BOOL),
+      Expression::Binary(op, ref left, ref right) => {
+        match op {
+          BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
+            promote_arithmetic_type(&left.data_type()?, &right.data_type()?)
+          },
+          BinaryOp::Equals | BinaryOp::NotEquals |
+          BinaryOp::LessThan | BinaryOp::LessThanEquals |
+          BinaryOp::GreaterThan | BinaryOp::GreaterThanEquals |
+          BinaryOp::And | BinaryOp::Or => Ok(Type::BOOL),
+          BinaryOp::Concat => Ok(Type::TEXT),
+        }
+      },
       Expression::CaseWhen(ref pairs, ref else_expr) => {
         let mut result_type = Type::NULL;
         for (_, then) in pairs.iter() {
@@ -414,16 +442,9 @@ impl Expression {
         Ok(result_type)
       },
       Expression::Cast(_, ref tpe) => Ok(tpe.as_ref().clone()),
-      Expression::Concat(_, _) => Ok(Type::TEXT),
       Expression::ColumnRef(_, ref table_info, _, ref idx) => {
         Ok(table_info.field_at(*idx).data_type().clone())
       },
-      Expression::Divide(ref left, ref right) => {
-        promote_arithmetic_type(&left.data_type()?, &right.data_type()?)
-      },
-      Expression::Equals(_, _) => Ok(Type::BOOL),
-      Expression::GreaterThan(_, _) => Ok(Type::BOOL),
-      Expression::GreaterThanEquals(_, _) => Ok(Type::BOOL),
       Expression::InputRef(_, _, ref tpe, _) => Ok(tpe.as_ref().clone()),
       Expression::Function(ref name, _) => {
         Err(
@@ -444,21 +465,14 @@ impl Expression {
       },
       Expression::IsNull(_) => Ok(Type::BOOL),
       Expression::IsNotNull(_) => Ok(Type::BOOL),
-      Expression::LessThan(_, _) => Ok(Type::BOOL),
-      Expression::LessThanEquals(_, _) => Ok(Type::BOOL),
       Expression::LiteralBool(_) => Ok(Type::BOOL),
       Expression::LiteralInt(_) => Ok(Type::INT),
       Expression::LiteralBigInt(_) => Ok(Type::BIGINT),
       Expression::LiteralFloat(_) => Ok(Type::FLOAT),
       Expression::LiteralDouble(_) => Ok(Type::DOUBLE),
       Expression::LiteralString(_) => Ok(Type::TEXT),
-      Expression::Multiply(ref left, ref right) => {
-        promote_arithmetic_type(&left.data_type()?, &right.data_type()?)
-      },
       Expression::Not(_) => Ok(Type::BOOL),
-      Expression::NotEquals(_, _) => Ok(Type::BOOL),
       Expression::Null => Ok(Type::NULL),
-      Expression::Or(_, _) => Ok(Type::BOOL),
       Expression::Star(ref parts) => {
         Err(
           Error::SQLAnalysisExpressionError(
@@ -469,9 +483,6 @@ impl Expression {
           )
         )
       },
-      Expression::Subtract(ref left, ref right) => {
-        promote_arithmetic_type(&left.data_type()?, &right.data_type()?)
-      },
       Expression::UnaryPlus(ref child) => child.data_type(),
       Expression::UnaryMinus(ref child) => child.data_type(),
     }
@@ -480,10 +491,9 @@ impl Expression {
   // Returns true if the expression is nullable.
   pub fn nullable(&self) -> Res<bool> {
     match self {
-      Expression::Add(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::AggregateFunction(ref kind, _) => Ok(kind.nullable()),
       Expression::Alias(ref child, _) => child.nullable(),
-      Expression::And(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
+      Expression::Binary(_, ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::CaseWhen(ref pairs, ref else_expr) => {
         // No ELSE clause means NULL is returned when no branch matches.
         if else_expr.is_none() {
@@ -497,15 +507,8 @@ impl Expression {
         else_expr.as_ref().unwrap().nullable()
       },
       Expression::Cast(ref expr, _) => expr.nullable(),
-      Expression::Concat(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::ColumnRef(_, ref table_info, _, ref idx) => {
         Ok(table_info.field_at(*idx).nullable())
-      },
-      Expression::Divide(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
-      Expression::Equals(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
-      Expression::GreaterThan(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
-      Expression::GreaterThanEquals(ref left, ref right) => {
-        Ok(left.nullable()? || right.nullable()?)
       },
       Expression::InputRef(_, _, _, nullable) => Ok(*nullable),
       Expression::Function(ref name, _) => {
@@ -527,19 +530,14 @@ impl Expression {
       },
       Expression::IsNull(_) => Ok(false),
       Expression::IsNotNull(_) => Ok(false),
-      Expression::LessThan(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
-      Expression::LessThanEquals(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::LiteralBool(_) => Ok(false),
       Expression::LiteralInt(_) => Ok(false),
       Expression::LiteralBigInt(_) => Ok(false),
       Expression::LiteralFloat(_) => Ok(false),
       Expression::LiteralDouble(_) => Ok(false),
       Expression::LiteralString(_) => Ok(false),
-      Expression::Multiply(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::Not(ref child) => child.nullable(),
-      Expression::NotEquals(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::Null => Ok(true),
-      Expression::Or(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::Star(ref parts) => {
         Err(
           Error::SQLAnalysisExpressionError(
@@ -550,7 +548,6 @@ impl Expression {
           )
         )
       },
-      Expression::Subtract(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::UnaryPlus(ref child) => child.nullable(),
       Expression::UnaryMinus(ref child) => child.nullable(),
     }
@@ -561,7 +558,6 @@ impl TreeNode<Expression> for Expression {
   #[inline]
   fn display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Expression::Add(ref left, ref right) => display_binary!(f, left, "+", right),
       Expression::AggregateFunction(ref kind, ref arg) => {
         write!(f, "{}(", kind.name())?;
         match arg {
@@ -574,7 +570,7 @@ impl TreeNode<Expression> for Expression {
         child.display(f)?;
         write!(f, " as {}", name)
       },
-      Expression::And(ref left, ref right) => display_binary!(f, left, "and", right),
+      Expression::Binary(op, ref left, ref right) => display_binary!(f, left, op.symbol(), right),
       Expression::CaseWhen(ref pairs, ref else_expr) => {
         write!(f, "case")?;
         for (when, then) in pairs.iter() {
@@ -594,16 +590,11 @@ impl TreeNode<Expression> for Expression {
         expr.display(f)?;
         write!(f, " as {})", tpe)
       },
-      Expression::Concat(ref left, ref right) => display_binary!(f, left, "||", right),
       Expression::ColumnRef(_, ref table_info, _, ref index) => {
         let name = table_info.field_at(*index).name();
         let tpe = table_info.field_at(*index).data_type();
         write!(f, "{}:{}:{}", name, index, tpe)
       },
-      Expression::Divide(ref left, ref right) => display_binary!(f, left, "/", right),
-      Expression::Equals(ref left, ref right) => display_binary!(f, left, "=", right),
-      Expression::GreaterThan(ref left, ref right) => display_binary!(f, left, ">", right),
-      Expression::GreaterThanEquals(ref left, ref right) => display_binary!(f, left, ">=", right),
       Expression::InputRef(ref index, ref name, ref tpe, _) => {
         write!(f, "{}:#{}:{}", name, index, tpe)
       },
@@ -622,23 +613,17 @@ impl TreeNode<Expression> for Expression {
       },
       Expression::IsNull(ref expr) => { expr.display(f)?; write!(f, " is null") },
       Expression::IsNotNull(ref expr) => { expr.display(f)?; write!(f, " is not null") },
-      Expression::LessThan(ref left, ref right) => display_binary!(f, left, "<", right),
-      Expression::LessThanEquals(ref left, ref right) => display_binary!(f, left, "<=", right),
       Expression::LiteralBool(value) => write!(f, "{}", value),
       Expression::LiteralInt(value) => write!(f, "{}", value),
       Expression::LiteralBigInt(value) => write!(f, "{}", value),
       Expression::LiteralFloat(value) => write!(f, "{}", value),
       Expression::LiteralDouble(value) => write!(f, "{}", value),
       Expression::LiteralString(value) => write!(f, "{}", value),
-      Expression::Multiply(ref left, ref right) => display_binary!(f, left, "x", right),
       Expression::Not(ref child) => display_unary!(f, "not ", child),
-      Expression::NotEquals(ref left, ref right) => display_binary!(f, left, "<>", right),
       Expression::Null => write!(f, "null"),
-      Expression::Or(ref left, ref right) => display_binary!(f, left, "or", right),
       Expression::Star(ref parts) => {
         write!(f, "${}{}*", parts.join("."), if parts.len() == 0 { "" } else { "." })
       },
-      Expression::Subtract(ref left, ref right) => display_binary!(f, left, "-", right),
       Expression::UnaryPlus(ref child) => display_unary!(f, "+", child),
       Expression::UnaryMinus(ref child) => display_unary!(f, "-", child),
     }
@@ -652,10 +637,9 @@ impl TreeNode<Expression> for Expression {
   #[inline]
   fn children(&self) -> Vec<&Expression> {
     match self {
-      Expression::Add(ref left, ref right) => vec![left, right],
       Expression::AggregateFunction(_, ref arg) => arg.iter().map(|a| a.as_ref()).collect(),
       Expression::Alias(ref child, _) => vec![child],
-      Expression::And(ref left, ref right) => vec![left, right],
+      Expression::Binary(_, ref left, ref right) => vec![left, right],
       Expression::CaseWhen(ref pairs, ref else_expr) => {
         let mut out: Vec<&Expression> = Vec::new();
         for (when, then) in pairs.iter() {
@@ -666,32 +650,21 @@ impl TreeNode<Expression> for Expression {
         out
       },
       Expression::Cast(ref expr, _) => vec![expr],
-      Expression::Concat(ref left, ref right) => vec![left, right],
       Expression::ColumnRef(_, _, _, _) => Vec::new(),
-      Expression::Divide(ref left, ref right) => vec![left, right],
-      Expression::Equals(ref left, ref right) => vec![left, right],
-      Expression::GreaterThan(ref left, ref right) => vec![left, right],
-      Expression::GreaterThanEquals(ref left, ref right) => vec![left, right],
       Expression::Function(_, ref args) => args.iter().collect(),
       Expression::Identifier(_, _) => Vec::new(),
       Expression::InputRef(_, _, _, _) => Vec::new(),
       Expression::IsNull(ref expr) => vec![expr],
       Expression::IsNotNull(ref expr) => vec![expr],
-      Expression::LessThan(ref left, ref right) => vec![left, right],
-      Expression::LessThanEquals(ref left, ref right) => vec![left, right],
       Expression::LiteralBool(_) => Vec::new(),
       Expression::LiteralInt(_) => Vec::new(),
       Expression::LiteralBigInt(_) => Vec::new(),
       Expression::LiteralFloat(_) => Vec::new(),
       Expression::LiteralDouble(_) => Vec::new(),
       Expression::LiteralString(_) => Vec::new(),
-      Expression::Multiply(ref left, ref right) => vec![left, right],
       Expression::Not(ref child) => vec![child],
-      Expression::NotEquals(ref left, ref right) => vec![left, right],
       Expression::Null => Vec::new(),
-      Expression::Or(ref left, ref right) => vec![left, right],
       Expression::Star(_) => Vec::new(),
-      Expression::Subtract(ref left, ref right) => vec![left, right],
       Expression::UnaryPlus(ref child) => vec![child],
       Expression::UnaryMinus(ref child) => vec![child],
     }
@@ -700,10 +673,6 @@ impl TreeNode<Expression> for Expression {
   #[inline]
   fn copy(&self, mut children: Vec<Expression>) -> Expression {
     match self {
-      Expression::Add(_, _) => {
-        let (left, right) = get_binary!("Add", children);
-        Expression::Add(Rc::new(left), Rc::new(right))
-      },
       Expression::AggregateFunction(ref kind, ref arg) => {
         // COUNT(*) has no argument, and so no child.
         let new_arg = if arg.is_some() {
@@ -718,9 +687,9 @@ impl TreeNode<Expression> for Expression {
         let child = get_unary!("Alias", children);
         Expression::Alias(Rc::new(child), name.clone())
       },
-      Expression::And(_, _) => {
-        let (left, right) = get_binary!("And", children);
-        Expression::And(Rc::new(left), Rc::new(right))
+      Expression::Binary(op, _, _) => {
+        let (left, right) = get_binary!(op.symbol(), children);
+        Expression::binary(*op, left, right)
       },
       Expression::CaseWhen(ref pairs, ref else_expr) => {
         let mut iter = children.into_iter();
@@ -738,28 +707,8 @@ impl TreeNode<Expression> for Expression {
         let child = get_unary!("Cast", children);
         Expression::Cast(Rc::new(child), tpe.clone())
       },
-      Expression::Concat(_, _) => {
-        let (left, right) = get_binary!("Concat", children);
-        Expression::Concat(Rc::new(left), Rc::new(right))
-      },
       Expression::ColumnRef(ref schema_info, ref table_info, ref alias, ref index) => {
         Expression::ColumnRef(schema_info.clone(), table_info.clone(), alias.clone(), *index)
-      },
-      Expression::Divide(_, _) => {
-        let (left, right) = get_binary!("Divide", children);
-        Expression::Divide(Rc::new(left), Rc::new(right))
-      },
-      Expression::Equals(_, _) => {
-        let (left, right) = get_binary!("Equals", children);
-        Expression::Equals(Rc::new(left), Rc::new(right))
-      },
-      Expression::GreaterThan(_, _) => {
-        let (left, right) = get_binary!("GreaterThan", children);
-        Expression::GreaterThan(Rc::new(left), Rc::new(right))
-      },
-      Expression::GreaterThanEquals(_, _) => {
-        let (left, right) = get_binary!("GreaterThanEquals", children);
-        Expression::GreaterThanEquals(Rc::new(left), Rc::new(right))
       },
       Expression::Function(name, _) => Expression::Function(name.clone(), Rc::new(children)),
       Expression::Identifier(parts, name) => Expression::Identifier(parts.clone(), name.clone()),
@@ -774,42 +723,18 @@ impl TreeNode<Expression> for Expression {
         let child = get_unary!("IsNotNull", children);
         Expression::IsNotNull(Rc::new(child))
       },
-      Expression::LessThan(_, _) => {
-        let (left, right) = get_binary!("LessThan", children);
-        Expression::LessThan(Rc::new(left), Rc::new(right))
-      },
-      Expression::LessThanEquals(_, _) => {
-        let (left, right) = get_binary!("LessThanEquals", children);
-        Expression::LessThanEquals(Rc::new(left), Rc::new(right))
-      },
       Expression::LiteralBool(value) => Expression::LiteralBool(*value),
       Expression::LiteralInt(value) => Expression::LiteralInt(*value),
       Expression::LiteralBigInt(value) => Expression::LiteralBigInt(*value),
       Expression::LiteralFloat(value) => Expression::LiteralFloat(*value),
       Expression::LiteralDouble(value) => Expression::LiteralDouble(*value),
       Expression::LiteralString(value) => Expression::LiteralString(value.clone()),
-      Expression::Multiply(_, _) => {
-        let (left, right) = get_binary!("Multiply", children);
-        Expression::Multiply(Rc::new(left), Rc::new(right))
-      },
       Expression::Not(_) => {
         let child = get_unary!("Not", children);
         Expression::Not(Rc::new(child))
       },
-      Expression::NotEquals(_, _) => {
-        let (left, right) = get_binary!("NotEquals", children);
-        Expression::NotEquals(Rc::new(left), Rc::new(right))
-      },
       Expression::Null => Expression::Null,
-      Expression::Or(_, _) => {
-        let (left, right) = get_binary!("Or", children);
-        Expression::Or(Rc::new(left), Rc::new(right))
-      },
       Expression::Star(parts) => Expression::Star(parts.clone()),
-      Expression::Subtract(_, _) => {
-        let (left, right) = get_binary!("Subtract", children);
-        Expression::Subtract(Rc::new(left), Rc::new(right))
-      },
       Expression::UnaryPlus(_) => {
         let child = get_unary!("UnaryPlus", children);
         Expression::UnaryPlus(Rc::new(child))
@@ -1783,7 +1708,7 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
 
 pub mod dsl {
   use std::rc::Rc;
-  use super::{Expression, Fields, LogicalPlan, SortKey, Type};
+  use super::{BinaryOp, Expression, Fields, LogicalPlan, SortKey, Type};
   pub use super::JoinType;
 
   // Expressions.
@@ -1852,7 +1777,7 @@ pub mod dsl {
   }
 
   pub fn add(left: Expression, right: Expression) -> Expression {
-    Expression::Add(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Add, left, right)
   }
 
   pub fn cast(expr: Expression, tpe: Type) -> Expression {
@@ -1860,15 +1785,15 @@ pub mod dsl {
   }
 
   pub fn subtract(left: Expression, right: Expression) -> Expression {
-    Expression::Subtract(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Subtract, left, right)
   }
 
   pub fn multiply(left: Expression, right: Expression) -> Expression {
-    Expression::Multiply(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Multiply, left, right)
   }
 
   pub fn divide(left: Expression, right: Expression) -> Expression {
-    Expression::Divide(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Divide, left, right)
   }
 
   pub fn _plus(child: Expression) -> Expression {
@@ -1880,27 +1805,27 @@ pub mod dsl {
   }
 
   pub fn equals(left: Expression, right: Expression) -> Expression {
-    Expression::Equals(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Equals, left, right)
   }
 
   pub fn less_than(left: Expression, right: Expression) -> Expression {
-    Expression::LessThan(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::LessThan, left, right)
   }
 
   pub fn greater_than(left: Expression, right: Expression) -> Expression {
-    Expression::GreaterThan(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::GreaterThan, left, right)
   }
 
   pub fn and(left: Expression, right: Expression) -> Expression {
-    Expression::And(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::And, left, right)
   }
 
   pub fn or(left: Expression, right: Expression) -> Expression {
-    Expression::Or(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Or, left, right)
   }
 
   pub fn concat(left: Expression, right: Expression) -> Expression {
-    Expression::Concat(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::Concat, left, right)
   }
 
   pub fn is_null(child: Expression) -> Expression {
@@ -1916,7 +1841,7 @@ pub mod dsl {
   }
 
   pub fn not_equals(left: Expression, right: Expression) -> Expression {
-    Expression::NotEquals(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::NotEquals, left, right)
   }
 
   pub fn case_when(
@@ -1930,11 +1855,11 @@ pub mod dsl {
   }
 
   pub fn less_than_equals(left: Expression, right: Expression) -> Expression {
-    Expression::LessThanEquals(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::LessThanEquals, left, right)
   }
 
   pub fn greater_than_equals(left: Expression, right: Expression) -> Expression {
-    Expression::GreaterThanEquals(Rc::new(left), Rc::new(right))
+    Expression::binary(BinaryOp::GreaterThanEquals, left, right)
   }
 
   // LogicalPlan nodes.
@@ -2105,60 +2030,68 @@ pub mod tests {
       Ok(Type::INT)
     );
     assert_eq!(
-      Expression::Add(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralBigInt(2)),
+      Expression::binary(
+        BinaryOp::Add,
+        Expression::LiteralInt(1),
+        Expression::LiteralBigInt(2)
       ).data_type(),
       Ok(Type::BIGINT)
     );
     assert_eq!(
-      Expression::And(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::And,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::BOOL)
     );
 
     // §3.3: Integer division stays integer.
     assert_eq!(
-      Expression::Divide(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Divide,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::INT)
     );
     assert_eq!(
-      Expression::Divide(
-        Rc::new(Expression::LiteralBigInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Divide,
+        Expression::LiteralBigInt(1),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::BIGINT)
     );
     assert_eq!(
-      Expression::Divide(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralBigInt(2)),
+      Expression::binary(
+        BinaryOp::Divide,
+        Expression::LiteralInt(1),
+        Expression::LiteralBigInt(2)
       ).data_type(),
       Ok(Type::BIGINT)
     );
     assert_eq!(
-      Expression::Divide(
-        Rc::new(Expression::LiteralBigInt(1)),
-        Rc::new(Expression::LiteralBigInt(2)),
+      Expression::binary(
+        BinaryOp::Divide,
+        Expression::LiteralBigInt(1),
+        Expression::LiteralBigInt(2)
       ).data_type(),
       Ok(Type::BIGINT)
     );
     assert_eq!(
-      Expression::Divide(
-        Rc::new(Expression::LiteralFloat(1.0)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Divide,
+        Expression::LiteralFloat(1.0),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::FLOAT)
     );
     assert_eq!(
-      Expression::Divide(
-        Rc::new(Expression::LiteralDouble(1.0)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Divide,
+        Expression::LiteralDouble(1.0),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::DOUBLE)
     );
@@ -2170,17 +2103,18 @@ pub mod tests {
       Ok(Type::BIGINT)
     );
     assert_eq!(
-      Expression::Equals(Rc::new(Expression::Null), Rc::new(Expression::Null)).data_type(),
+      Expression::binary(BinaryOp::Equals, Expression::Null, Expression::Null).data_type(),
       Ok(Type::BOOL)
     );
     assert_eq!(
-      Expression::GreaterThan(Rc::new(Expression::Null), Rc::new(Expression::Null)).data_type(),
+      Expression::binary(BinaryOp::GreaterThan, Expression::Null, Expression::Null).data_type(),
       Ok(Type::BOOL)
     );
     assert_eq!(
-      Expression::GreaterThanEquals(
-        Rc::new(Expression::Null),
-        Rc::new(Expression::Null)
+      Expression::binary(
+        BinaryOp::GreaterThanEquals,
+        Expression::Null,
+        Expression::Null
       ).data_type(),
       Ok(Type::BOOL)
     );
@@ -2204,11 +2138,11 @@ pub mod tests {
       )
     );
     assert_eq!(
-      Expression::LessThan(Rc::new(Expression::Null), Rc::new(Expression::Null)).data_type(),
+      Expression::binary(BinaryOp::LessThan, Expression::Null, Expression::Null).data_type(),
       Ok(Type::BOOL)
     );
     assert_eq!(
-      Expression::LessThanEquals(Rc::new(Expression::Null), Rc::new(Expression::Null)).data_type(),
+      Expression::binary(BinaryOp::LessThanEquals, Expression::Null, Expression::Null).data_type(),
       Ok(Type::BOOL)
     );
     assert_eq!(Expression::LiteralBool(true).data_type(), Ok(Type::BOOL));
@@ -2218,9 +2152,10 @@ pub mod tests {
     assert_eq!(Expression::LiteralDouble(1f64).data_type(), Ok(Type::DOUBLE));
     assert_eq!(Expression::LiteralString(Rc::new("foo".to_string())).data_type(), Ok(Type::TEXT));
     assert_eq!(
-      Expression::Multiply(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralFloat(1f32)),
+      Expression::binary(
+        BinaryOp::Multiply,
+        Expression::LiteralInt(1),
+        Expression::LiteralFloat(1f32)
       ).data_type(),
       Ok(Type::FLOAT)
     );
@@ -2228,21 +2163,23 @@ pub mod tests {
 
     // §3.2: NULL op T infers type T; NULL op NULL infers NULL.
     assert_eq!(
-      Expression::Add(Rc::new(Expression::Null), Rc::new(Expression::LiteralInt(1))).data_type(),
+      Expression::binary(BinaryOp::Add, Expression::Null, Expression::LiteralInt(1)).data_type(),
       Ok(Type::INT)
     );
     assert_eq!(
-      Expression::Add(
+      Expression::Binary(
+        BinaryOp::Add,
         Rc::new(Expression::LiteralDouble(1.0)), Rc::new(Expression::Null)
       ).data_type(),
       Ok(Type::DOUBLE)
     );
     assert_eq!(
-      Expression::Add(Rc::new(Expression::Null), Rc::new(Expression::Null)).data_type(),
+      Expression::binary(BinaryOp::Add, Expression::Null, Expression::Null).data_type(),
       Ok(Type::NULL)
     );
     assert_eq!(
-      Expression::Divide(
+      Expression::Binary(
+        BinaryOp::Divide,
         Rc::new(Expression::Null), Rc::new(Expression::LiteralBigInt(1))
       ).data_type(),
       Ok(Type::BIGINT)
@@ -2250,7 +2187,8 @@ pub mod tests {
 
     // §3.4 / §8.2: Non-numeric operands in arithmetic are a type error.
     assert_eq!(
-      Expression::Add(
+      Expression::Binary(
+        BinaryOp::Add,
         Rc::new(Expression::LiteralDouble(1.0)),
         Rc::new(Expression::LiteralString(Rc::new("x".to_string()))),
       ).data_type(),
@@ -2259,18 +2197,20 @@ pub mod tests {
       ))
     );
     assert_eq!(
-      Expression::Multiply(
-        Rc::new(Expression::LiteralFloat(1.0)),
-        Rc::new(Expression::LiteralBool(true)),
+      Expression::binary(
+        BinaryOp::Multiply,
+        Expression::LiteralFloat(1.0),
+        Expression::LiteralBool(true)
       ).data_type(),
       Err(Error::SQLAnalysisExpressionError(
         "Cannot reconcile data types FLOAT and BOOL".to_string()
       ))
     );
     assert_eq!(
-      Expression::Or(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Or,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::BOOL)
     );
@@ -2291,9 +2231,10 @@ pub mod tests {
       )
     );
     assert_eq!(
-      Expression::Subtract(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralDouble(2f64)),
+      Expression::binary(
+        BinaryOp::Subtract,
+        Expression::LiteralInt(1),
+        Expression::LiteralDouble(2f64)
       ).data_type(),
       Ok(Type::DOUBLE)
     );
@@ -2306,7 +2247,8 @@ pub mod tests {
       Ok(Type::FLOAT)
     );
     assert_eq!(
-      Expression::Concat(
+      Expression::Binary(
+        BinaryOp::Concat,
         Rc::new(Expression::LiteralString(Rc::new("a".to_string()))),
         Rc::new(Expression::LiteralString(Rc::new("b".to_string()))),
       ).data_type(),
@@ -2316,9 +2258,10 @@ pub mod tests {
     assert_eq!(Expression::IsNotNull(Rc::new(Expression::Null)).data_type(), Ok(Type::BOOL));
     assert_eq!(Expression::Not(Rc::new(Expression::LiteralBool(true))).data_type(), Ok(Type::BOOL));
     assert_eq!(
-      Expression::NotEquals(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::NotEquals,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).data_type(),
       Ok(Type::BOOL)
     );
@@ -2392,31 +2335,35 @@ pub mod tests {
 
     // Arithmetic: nullable if either side is.
     assert_eq!(
-      Expression::Add(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Add,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).nullable(),
       Ok(false)
     );
     assert_eq!(
-      Expression::Add(
-        Rc::new(Expression::Null),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Add,
+        Expression::Null,
+        Expression::LiteralInt(2)
       ).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::Subtract(Rc::new(Expression::Null), Rc::new(Expression::Null)).nullable(),
+      Expression::binary(BinaryOp::Subtract, Expression::Null, Expression::Null).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::Multiply(
+      Expression::Binary(
+        BinaryOp::Multiply,
         Rc::new(Expression::LiteralInt(1)), Rc::new(Expression::Null)
       ).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::Divide(
+      Expression::Binary(
+        BinaryOp::Divide,
         Rc::new(Expression::LiteralInt(1)), Rc::new(Expression::LiteralInt(2))
       ).nullable(),
       Ok(false)
@@ -2424,39 +2371,44 @@ pub mod tests {
 
     // Comparisons: nullable if either operand is nullable.
     assert_eq!(
-      Expression::Equals(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Equals,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).nullable(),
       Ok(false)
     );
     assert_eq!(
-      Expression::Equals(
-        Rc::new(Expression::Null),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::Equals,
+        Expression::Null,
+        Expression::LiteralInt(2)
       ).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::NotEquals(
-        Rc::new(Expression::Null),
-        Rc::new(Expression::LiteralInt(1)),
+      Expression::binary(
+        BinaryOp::NotEquals,
+        Expression::Null,
+        Expression::LiteralInt(1)
       ).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::NotEquals(
-        Rc::new(Expression::LiteralInt(1)),
-        Rc::new(Expression::LiteralInt(2)),
+      Expression::binary(
+        BinaryOp::NotEquals,
+        Expression::LiteralInt(1),
+        Expression::LiteralInt(2)
       ).nullable(),
       Ok(false)
     );
     assert_eq!(
-      Expression::LessThan(Rc::new(Expression::Null), Rc::new(Expression::Null)).nullable(),
+      Expression::binary(BinaryOp::LessThan, Expression::Null, Expression::Null).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::GreaterThan(
+      Expression::Binary(
+        BinaryOp::GreaterThan,
         Rc::new(Expression::LiteralInt(1)), Rc::new(Expression::LiteralInt(2))
       ).nullable(),
       Ok(false)
@@ -2464,30 +2416,34 @@ pub mod tests {
 
     // Logical: nullable if either operand is.
     assert_eq!(
-      Expression::And(
-        Rc::new(Expression::LiteralBool(true)),
-        Rc::new(Expression::LiteralBool(false)),
+      Expression::binary(
+        BinaryOp::And,
+        Expression::LiteralBool(true),
+        Expression::LiteralBool(false)
       ).nullable(),
       Ok(false)
     );
     assert_eq!(
-      Expression::And(
-        Rc::new(Expression::Null),
-        Rc::new(Expression::LiteralBool(false)),
+      Expression::binary(
+        BinaryOp::And,
+        Expression::Null,
+        Expression::LiteralBool(false)
       ).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::Or(
-        Rc::new(Expression::Null),
-        Rc::new(Expression::LiteralBool(true)),
+      Expression::binary(
+        BinaryOp::Or,
+        Expression::Null,
+        Expression::LiteralBool(true)
       ).nullable(),
       Ok(true)
     );
     assert_eq!(
-      Expression::Or(
-        Rc::new(Expression::LiteralBool(false)),
-        Rc::new(Expression::LiteralBool(true)),
+      Expression::binary(
+        BinaryOp::Or,
+        Expression::LiteralBool(false),
+        Expression::LiteralBool(true)
       ).nullable(),
       Ok(false)
     );
@@ -2500,14 +2456,16 @@ pub mod tests {
 
     // Concat: propagates nullability.
     assert_eq!(
-      Expression::Concat(
+      Expression::Binary(
+        BinaryOp::Concat,
         Rc::new(Expression::LiteralString(Rc::new("a".to_string()))),
         Rc::new(Expression::LiteralString(Rc::new("b".to_string()))),
       ).nullable(),
       Ok(false)
     );
     assert_eq!(
-      Expression::Concat(
+      Expression::Binary(
+        BinaryOp::Concat,
         Rc::new(Expression::Null),
         Rc::new(Expression::LiteralString(Rc::new("b".to_string()))),
       ).nullable(),

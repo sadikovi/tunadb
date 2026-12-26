@@ -19,6 +19,7 @@ use crate::sql::key::{KeyValue, cmp_key_values, encode_key_part};
 use crate::sql::mem::{MemSize, MemoryPool, Reservation};
 use crate::sql::plan::{
   AggregateKind,
+  BinaryOp,
   Expression,
   JoinType,
   LogicalPlan,
@@ -143,6 +144,136 @@ fn read_column(row: &Row, idx: usize, tpe: &Type) -> Res<ExprEvalResult> {
   }
 }
 
+// Evaluates `+`, `-`, `*` or `/` for two values of the same numeric type. The integer functions
+// return None if the result is out of range (§8.5), `symbol` is used in the error message.
+fn eval_arithmetic(
+  symbol: &str,
+  left: ExprEvalResult,
+  right: ExprEvalResult,
+  int_op: fn(i32, i32) -> Option<i32>,
+  bigint_op: fn(i64, i64) -> Option<i64>,
+  float_op: fn(f32, f32) -> f32,
+  double_op: fn(f64, f64) -> f64,
+) -> Res<ExprEvalResult> {
+  match (left, right) {
+    (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => {
+      match int_op(l, r) {
+        Some(value) => Ok(ExprEvalResult::Int(value)),
+        None => {
+          Err(Error::SQLExecutionError(format!("Int ({} {} {}) out of range", l, symbol, r)))
+        },
+      }
+    },
+    (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => {
+      match bigint_op(l, r) {
+        Some(value) => Ok(ExprEvalResult::BigInt(value)),
+        None => {
+          Err(Error::SQLExecutionError(format!("BigInt ({} {} {}) out of range", l, symbol, r)))
+        },
+      }
+    },
+    (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
+      check_overflow("Float", l, symbol, r, float_op(l, r)).map(ExprEvalResult::Float)
+    },
+    (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
+      check_overflow("Double", l, symbol, r, double_op(l, r)).map(ExprEvalResult::Double)
+    },
+    (l, r) => unreachable!("Unexpected type combination {:?} {} {:?}", l, symbol, r),
+  }
+}
+
+// Evaluates AND or OR (§2.6). An operand that is equal to `decisive` decides the result: FALSE for
+// AND, TRUE for OR. The right operand is not evaluated if the left one is decisive.
+fn eval_logical(
+  left: &Expression,
+  right: &Expression,
+  row: &Row,
+  decisive: bool,
+) -> Res<ExprEvalResult> {
+  let decisive = ExprEvalResult::Bool(decisive);
+  let lvalue = expr_eval(left, row)?;
+  if lvalue == decisive {
+    return Ok(decisive);
+  }
+  let rvalue = expr_eval(right, row)?;
+  if rvalue == decisive {
+    return Ok(decisive);
+  }
+  match (lvalue, rvalue) {
+    (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
+    // Neither operand is decisive, so both have the same value: TRUE for AND, FALSE for OR.
+    (ExprEvalResult::Bool(value), ExprEvalResult::Bool(_)) => Ok(ExprEvalResult::Bool(value)),
+    (l, r) => unreachable!("Unexpected type combination {:?} and {:?}", l, r),
+  }
+}
+
+// Evaluates a binary operator, except AND and OR, for the values of its operands. The result is
+// NULL if one of the operands is (§2).
+fn eval_binary(
+  op: BinaryOp,
+  left: ExprEvalResult,
+  right: ExprEvalResult,
+) -> Res<ExprEvalResult> {
+  if left == ExprEvalResult::Null || right == ExprEvalResult::Null {
+    return Ok(ExprEvalResult::Null);
+  }
+
+  // The comparison operators order values as ORDER BY does, NaN included (§8.6).
+  let compare = |matches: fn(Ordering) -> bool| {
+    Ok(ExprEvalResult::Bool(matches(cmp_values(&left, &right))))
+  };
+
+  match op {
+    BinaryOp::Add => {
+      eval_arithmetic(
+        "+", left, right, i32::checked_add, i64::checked_add, |l, r| l + r, |l, r| l + r
+      )
+    },
+    BinaryOp::Subtract => {
+      eval_arithmetic(
+        "-", left, right, i32::checked_sub, i64::checked_sub, |l, r| l - r, |l, r| l - r
+      )
+    },
+    BinaryOp::Multiply => {
+      eval_arithmetic(
+        "*", left, right, i32::checked_mul, i64::checked_mul, |l, r| l * r, |l, r| l * r
+      )
+    },
+    // Integer division truncates toward zero (§3.3). Division by zero is an error for all types,
+    // and so is MIN / -1, which is out of range (§8.5).
+    BinaryOp::Divide => {
+      let is_zero = match right {
+        ExprEvalResult::Int(v) => v == 0,
+        ExprEvalResult::BigInt(v) => v == 0,
+        ExprEvalResult::Float(v) => v == 0.0,
+        ExprEvalResult::Double(v) => v == 0.0,
+        _ => false,
+      };
+      if is_zero {
+        return Err(Error::SQLExecutionError("Division by zero".to_string()));
+      }
+      eval_arithmetic(
+        "/", left, right, i32::checked_div, i64::checked_div, |l, r| l / r, |l, r| l / r
+      )
+    },
+    BinaryOp::Equals => compare(|ordering| ordering == Ordering::Equal),
+    BinaryOp::NotEquals => compare(|ordering| ordering != Ordering::Equal),
+    BinaryOp::LessThan => compare(|ordering| ordering == Ordering::Less),
+    BinaryOp::LessThanEquals => compare(|ordering| ordering != Ordering::Greater),
+    BinaryOp::GreaterThan => compare(|ordering| ordering == Ordering::Greater),
+    BinaryOp::GreaterThanEquals => compare(|ordering| ordering != Ordering::Less),
+    BinaryOp::Concat => {
+      match (left, right) {
+        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => {
+          Ok(ExprEvalResult::Text(format!("{}{}", l, r)))
+        },
+        (l, r) => unreachable!("Concat: unexpected type combination {:?} || {:?}", l, r),
+      }
+    },
+    BinaryOp::And | BinaryOp::Or => unreachable!("{:?} is evaluated by eval_logical", op),
+  }
+}
+
 // Recursively evaluates `expr` against the given `row`.
 //
 // The analysis pass guarantees that every `Expression` reaching this function
@@ -154,47 +285,11 @@ fn read_column(row: &Row, idx: usize, tpe: &Type) -> Res<ExprEvalResult> {
 // propagates NULL, except IS NULL / IS NOT NULL which always return a Bool.
 fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
   match expr {
-    Expression::Add(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => {
-          match l.checked_add(r) {
-            Some(value) => Ok(ExprEvalResult::Int(value)),
-            None => Err(Error::SQLExecutionError(format!("Int ({} + {}) out of range", l, r)))
-          }
-        },
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => {
-          match l.checked_add(r) {
-            Some(value) => Ok(ExprEvalResult::BigInt(value)),
-            None => Err(Error::SQLExecutionError(format!("BigInt ({} + {}) out of range", l, r)))
-          }
-        },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          check_overflow("Float", l, "+", r, l + r).map(ExprEvalResult::Float)
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          check_overflow("Double", l, "+", r, l + r).map(ExprEvalResult::Double)
-        },
-        (l, r) => unreachable!("Add: unexpected type combination {:?} + {:?}", l, r),
-      }
-    },
     Expression::Alias(ref child, _) => expr_eval(child, row),
-    // The right operand is not evaluated when the left one is FALSE (§2.6).
-    Expression::And(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      if lvalue == ExprEvalResult::Bool(false) {
-        return Ok(lvalue);
-      }
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        // NULL AND FALSE = FALSE (§2.6).
-        (_, ExprEvalResult::Bool(false)) => Ok(ExprEvalResult::Bool(false)),
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l && r)),
-        (l, r) => unreachable!("And: unexpected type combination {:?} AND {:?}", l, r),
-      }
+    Expression::Binary(BinaryOp::And, ref left, ref right) => eval_logical(left, right, row, false),
+    Expression::Binary(BinaryOp::Or, ref left, ref right) => eval_logical(left, right, row, true),
+    Expression::Binary(op, ref left, ref right) => {
+      eval_binary(*op, expr_eval(left, row)?, expr_eval(right, row)?)
     },
     // Returns the first THEN whose WHEN condition evaluates to TRUE.
     // If no branch matches and there is no ELSE, returns NULL.
@@ -299,66 +394,12 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
         },
       }
     },
-    Expression::Concat(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => {
-          Ok(ExprEvalResult::Text(format!("{}{}", l, r)))
-        },
-        (l, r) => unreachable!("Concat: unexpected type combination {:?} || {:?}", l, r),
-      }
-    },
     // Reads the column at `index` from the row. The static type comes from the
     // table schema rather than the value, so we always know which Row getter to call.
     Expression::ColumnRef(_, ref table_info, _, ref index) => {
       read_column(row, *index, table_info.field_at(*index).data_type())
     },
     Expression::InputRef(ref index, _, ref tpe, _) => read_column(row, *index, tpe),
-    // Integer division truncates toward zero (§3.3). Division by zero and
-    // MIN / -1 (which would overflow) are both runtime errors (§8.5).
-    // Float / double division by zero is also a runtime error (§8.5).
-    Expression::Divide(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => {
-          match l.checked_div(r) {
-            Some(value) => Ok(ExprEvalResult::Int(value)),
-            None if r == 0 => Err(Error::SQLExecutionError("Division by zero".to_string())),
-            None => Err(Error::SQLExecutionError(format!("Int ({} / {}) out of range", l, r))),
-          }
-        },
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => {
-          match l.checked_div(r) {
-            Some(value) => Ok(ExprEvalResult::BigInt(value)),
-            None if r == 0 => Err(Error::SQLExecutionError("Division by zero".to_string())),
-            None => Err(Error::SQLExecutionError(format!("BigInt ({} / {}) out of range", l, r))),
-          }
-        },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          if r == 0.0 { return Err(Error::SQLExecutionError("Division by zero".to_string())); }
-          check_overflow("Float", l, "/", r, l / r).map(ExprEvalResult::Float)
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          if r == 0.0 { return Err(Error::SQLExecutionError("Division by zero".to_string())); }
-          check_overflow("Double", l, "/", r, l / r).map(ExprEvalResult::Double)
-        },
-        (l, r) => unreachable!("Divide: unexpected type combination {:?} / {:?}", l, r),
-      }
-    },
-    // The comparison operators order values as ORDER BY does, NaN included (§8.6).
-    Expression::Equals(ref left, ref right) => {
-      compare(left, right, row, |ordering| ordering == Ordering::Equal)
-    },
-    Expression::GreaterThan(ref left, ref right) => {
-      compare(left, right, row, |ordering| ordering == Ordering::Greater)
-    },
-    Expression::GreaterThanEquals(ref left, ref right) => {
-      compare(left, right, row, |ordering| ordering != Ordering::Less)
-    },
     Expression::AggregateFunction(kind, _) => {
       unreachable!("AggregateFunction: {} is evaluated by the aggregate operator", kind.name())
     },
@@ -377,44 +418,12 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
     Expression::IsNotNull(ref child) => {
       Ok(ExprEvalResult::Bool(expr_eval(child, row)? != ExprEvalResult::Null))
     },
-    Expression::LessThan(ref left, ref right) => {
-      compare(left, right, row, |ordering| ordering == Ordering::Less)
-    },
-    Expression::LessThanEquals(ref left, ref right) => {
-      compare(left, right, row, |ordering| ordering != Ordering::Greater)
-    },
     Expression::LiteralBool(value) => Ok(ExprEvalResult::Bool(*value)),
     Expression::LiteralInt(value) => Ok(ExprEvalResult::Int(*value)),
     Expression::LiteralBigInt(value) => Ok(ExprEvalResult::BigInt(*value)),
     Expression::LiteralFloat(value) => Ok(ExprEvalResult::Float(*value)),
     Expression::LiteralDouble(value) => Ok(ExprEvalResult::Double(*value)),
     Expression::LiteralString(value) => Ok(ExprEvalResult::Text(value.as_ref().clone())),
-    Expression::Multiply(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => {
-          match l.checked_mul(r) {
-            Some(value) => Ok(ExprEvalResult::Int(value)),
-            None => Err(Error::SQLExecutionError(format!("Int ({} * {}) out of range", l, r))),
-          }
-        },
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => {
-          match l.checked_mul(r) {
-            Some(value) => Ok(ExprEvalResult::BigInt(value)),
-            None => Err(Error::SQLExecutionError(format!("BigInt ({} * {}) out of range", l, r))),
-          }
-        },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          check_overflow("Float", l, "*", r, l * r).map(ExprEvalResult::Float)
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          check_overflow("Double", l, "*", r, l * r).map(ExprEvalResult::Double)
-        },
-        (l, r) => unreachable!("Multiply: unexpected type combination {:?} * {:?}", l, r),
-      }
-    },
     Expression::Not(ref child) => {
       match expr_eval(child, row)? {
         ExprEvalResult::Null => Ok(ExprEvalResult::Null),
@@ -422,53 +431,9 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
         v => unreachable!("Not: unexpected type combination {:?}", v),
       }
     },
-    Expression::NotEquals(ref left, ref right) => {
-      compare(left, right, row, |ordering| ordering != Ordering::Equal)
-    },
     Expression::Null => Ok(ExprEvalResult::Null),
-    // The right operand is not evaluated when the left one is TRUE (§2.6).
-    Expression::Or(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      if lvalue == ExprEvalResult::Bool(true) {
-        return Ok(lvalue);
-      }
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        // NULL OR TRUE = TRUE (§2.6).
-        (_, ExprEvalResult::Bool(true)) => Ok(ExprEvalResult::Bool(true)),
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l || r)),
-        (l, r) => unreachable!("Or: unexpected type combination {:?} OR {:?}", l, r),
-      }
-    },
     Expression::Star(ref parts) => {
       unreachable!("Star: unresolved expression for parts {:?}", parts)
-    },
-    Expression::Subtract(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => {
-          match l.checked_sub(r) {
-            Some(value) => Ok(ExprEvalResult::Int(value)),
-            None => Err(Error::SQLExecutionError(format!("Int ({} - {}) out of range", l, r))),
-          }
-        },
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => {
-          match l.checked_sub(r) {
-            Some(value) => Ok(ExprEvalResult::BigInt(value)),
-            None => Err(Error::SQLExecutionError(format!("BigInt ({} - {}) out of range", l, r))),
-          }
-        },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          check_overflow("Float", l, "-", r, l - r).map(ExprEvalResult::Float)
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          check_overflow("Double", l, "-", r, l - r).map(ExprEvalResult::Double)
-        },
-        (l, r) => unreachable!("Subtract: unexpected type combination {:?} - {:?}", l, r),
-      }
     },
     Expression::UnaryPlus(ref child) => {
       match expr_eval(child, row)? {
@@ -819,22 +784,6 @@ fn sort_rows(
 // Compares two non-NULL values of the same type in the order of ORDER BY.
 fn cmp_values(a: &ExprEvalResult, b: &ExprEvalResult) -> Ordering {
   cmp_key_values(key_value(a), key_value(b))
-}
-
-// Evaluates a comparison operator: NULL if an operand is NULL, otherwise `matches` applied to the
-// order of the operands.
-fn compare(
-  left: &Expression,
-  right: &Expression,
-  row: &Row,
-  matches: fn(Ordering) -> bool,
-) -> Res<ExprEvalResult> {
-  let lvalue = expr_eval(left, row)?;
-  let rvalue = expr_eval(right, row)?;
-  if lvalue == ExprEvalResult::Null || rvalue == ExprEvalResult::Null {
-    return Ok(ExprEvalResult::Null);
-  }
-  Ok(ExprEvalResult::Bool(matches(cmp_values(&lvalue, &rvalue))))
 }
 
 // Heap memory held by a value, on top of the size of the value itself.
@@ -1362,7 +1311,7 @@ mod tests {
     INFORMATION_SCHEMA_RELATIONS,
     INFORMATION_SCHEMA_SCHEMATA,
   };
-  use crate::sql::plan::{AggregateKind, Expression, PhysicalPlan, dsl::*};
+  use crate::sql::plan::{AggregateKind, BinaryOp, Expression, PhysicalPlan, dsl::*};
   use crate::sql::row::Row;
   use crate::sql::session::Session;
   use crate::sql::types::{Field, Fields, Type};
@@ -3495,18 +3444,16 @@ mod tests {
           assert_eq!(encode(*a).cmp(&encode(*b)), expected, "key order of {}", context);
           assert_eq!(cmp_key_values(*b, *a), expected.reverse(), "symmetry of {}", context);
           let (l, r) = (literal(a), literal(b));
-          let op = |make: fn(Rc<Expression>, Rc<Expression>) -> Expression| {
-            eval_bool(make(Rc::new(l.clone()), Rc::new(r.clone())))
-          };
-          assert_eq!(op(Expression::Equals), expected == Ordering::Equal, "= {}", context);
-          assert_eq!(op(Expression::NotEquals), expected != Ordering::Equal, "<> {}", context);
-          assert_eq!(op(Expression::LessThan), expected == Ordering::Less, "< {}", context);
+          let op = |op: BinaryOp| eval_bool(Expression::binary(op, l.clone(), r.clone()));
+          assert_eq!(op(BinaryOp::Equals), expected == Ordering::Equal, "= {}", context);
+          assert_eq!(op(BinaryOp::NotEquals), expected != Ordering::Equal, "<> {}", context);
+          assert_eq!(op(BinaryOp::LessThan), expected == Ordering::Less, "< {}", context);
           assert_eq!(
-            op(Expression::LessThanEquals), expected != Ordering::Greater, "<= {}", context
+            op(BinaryOp::LessThanEquals), expected != Ordering::Greater, "<= {}", context
           );
-          assert_eq!(op(Expression::GreaterThan), expected == Ordering::Greater, "> {}", context);
+          assert_eq!(op(BinaryOp::GreaterThan), expected == Ordering::Greater, "> {}", context);
           assert_eq!(
-            op(Expression::GreaterThanEquals), expected != Ordering::Less, ">= {}", context
+            op(BinaryOp::GreaterThanEquals), expected != Ordering::Less, ">= {}", context
           );
         }
       }
