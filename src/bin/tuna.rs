@@ -1,5 +1,6 @@
 use std::io::{self, Write};
-use tunadb::api::{Database, QueryResult};
+use tunadb::api::Database;
+use tunadb::common::error::Res;
 use tunadb::sql::row::Row;
 use tunadb::sql::types::{Fields, Type};
 
@@ -63,18 +64,20 @@ fn repl(db: &mut Database) {
 }
 
 fn run_sql(db: &mut Database, sql: &str) {
-  match db.with_transaction(|txn| txn.execute(sql)) {
-    Ok(result) => print_result(result),
+  // Rows are evaluated lazily, so reading them can fail too. Read all of them in the transaction,
+  // so that such an error is reported as any other error of the statement.
+  let result = db.with_transaction(|txn| {
+    let result = txn.execute(sql)?;
+    let rows = result.rows.collect::<Res<Vec<Row>>>()?;
+    Ok((result.fields, rows))
+  });
+  match result {
+    Ok((fields, rows)) => print_result(&fields, &rows),
     Err(e) => println!("Error: {}", e),
   }
 }
 
-fn print_result(result: QueryResult) {
-  let fields = result.fields;
-  let rows: Vec<Row> = result.rows
-    .map(|r| r.expect("row error"))
-    .collect();
-
+fn print_result(fields: &Fields, rows: &[Row]) {
   if fields.get().is_empty() {
     println!("OK");
     return;
@@ -83,7 +86,7 @@ fn print_result(result: QueryResult) {
   // Collect cell strings.
   let headers: Vec<String> = fields.get().iter().map(|f| f.name().to_string()).collect();
   let cells: Vec<Vec<String>> = rows.iter()
-    .map(|row| (0..fields.get().len()).map(|i| cell_value(row, &fields, i)).collect())
+    .map(|row| (0..fields.get().len()).map(|i| cell_value(row, fields, i)).collect())
     .collect();
 
   // Calculate column widths.
