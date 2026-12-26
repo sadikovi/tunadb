@@ -336,7 +336,7 @@ pub fn init_catalog(txn: &TransactionRef) -> Res<()> {
 // Catalog API: Creates schema with the provided name.
 // When `optional` is set to true, ignores the operation if the schema already exists.
 pub fn create_schema(txn: &TransactionRef, schema_name: &str, optional: bool) -> Res<()> {
-  assert_information_schema(&schema_name)?;
+  assert_information_schema_for_write(&schema_name)?;
   create_schema_internal(&txn, &schema_name, optional)
 }
 
@@ -361,7 +361,7 @@ pub fn drop_schema(
   cascade: bool,
   optional: bool
 ) -> Res<()> {
-  assert_information_schema(&schema_name)?;
+  assert_information_schema_for_write(&schema_name)?;
   drop_schema_internal(&txn, &schema_name, cascade, optional)
 }
 
@@ -376,7 +376,7 @@ pub fn create_relation(
   relation_fields: Fields,
   optional: bool
 ) -> Res<()> {
-  assert_information_schema(&schema_name)?;
+  assert_information_schema_for_write(&schema_name)?;
   let schema = get_schema(&txn, &schema_name)?;
   create_relation_internal(
     &txn,
@@ -419,7 +419,7 @@ pub fn drop_relation(
   relation_name: &str,
   optional: bool
 ) -> Res<()> {
-  assert_information_schema(&schema_name)?;
+  assert_information_schema_for_write(&schema_name)?;
   let schema = get_schema(&txn, &schema_name)?;
   drop_relation_internal(&txn, &schema, &relation_name, optional)
 }
@@ -435,14 +435,31 @@ pub fn create_relation_data(txn: &TransactionRef, relation: &RelationInfo) -> Re
   create_set(&txn, &u64_u8!(relation.relation_id))
 }
 
-// Assert if the current schema is information schema.
-// We don't allow any modifications in the information schema.
+// Error for an attempt to change the information schema, all system views belong to it.
+fn modify_information_schema_err() -> Error {
+  Error::OperationIsNotAllowed(format!("Cannot modify {}", INFORMATION_SCHEMA))
+}
+
+// Returns an error if the schema is the information schema, which cannot be modified.
+// Must be called before any change to a schema or its relations.
 #[inline]
-fn assert_information_schema(schema_name: &str) -> Res<()> {
+fn assert_information_schema_for_write(schema_name: &str) -> Res<()> {
   if schema_name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
-    Err(Error::OperationIsNotAllowed(format!("Cannot modify {}", INFORMATION_SCHEMA)))
+    Err(modify_information_schema_err())
   } else {
     Ok(())
+  }
+}
+
+// Catalog API: Returns relation data to insert, update, or delete rows. Creates it if needed.
+// Returns an error if the relation cannot be modified, so all writes of rows must use this method.
+pub fn get_relation_data_for_write(txn: &TransactionRef, relation: &RelationInfo) -> Res<Set> {
+  match relation.relation_type {
+    RelationType::SYSTEM_VIEW => Err(modify_information_schema_err()),
+    RelationType::TABLE => match get_relation_data(txn, relation) {
+      Some(set) => Ok(set),
+      None => create_relation_data(txn, relation),
+    },
   }
 }
 

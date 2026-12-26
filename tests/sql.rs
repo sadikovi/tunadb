@@ -875,6 +875,61 @@ fn test_delete_rollback() {
   ]);
 }
 
+#[test]
+fn test_delete_from_subquery_is_an_error() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  for sql in [
+    "DELETE FROM (SELECT a FROM t)",
+    "DELETE FROM (SELECT a FROM t) q WHERE q.a = 1",
+  ] {
+    query_err(&mut db, sql, "DELETE FROM requires a table");
+  }
+}
+
+//====================
+// Not allowed changes
+//====================
+
+#[test]
+fn test_drop_schema_not_empty() {
+  let mut db = setup();
+  query_txn_commit(&mut db, &[
+    "CREATE SCHEMA s",
+    "CREATE TABLE s.t (a INT)",
+    "INSERT INTO s.t VALUES (1)",
+  ]);
+  query_err(&mut db, "DROP SCHEMA s", "Schema is not empty: s");
+  // Nothing has been dropped.
+  let rows = query(&mut db, "SELECT a FROM s.t");
+  assert_rows(&rows, &[&[Val::Int(1)]]);
+
+  query(&mut db, "DROP SCHEMA s CASCADE");
+  query_err(&mut db, "SELECT a FROM s.t", "Schema s does not exist");
+}
+
+#[test]
+fn test_information_schema_cannot_be_modified() {
+  let mut db = setup();
+  for sql in [
+    "CREATE SCHEMA \"Information_Schema\"",
+    "DROP SCHEMA information_schema",
+    "DROP SCHEMA information_schema CASCADE",
+    "CREATE TABLE information_schema.t (a INT)",
+    "DROP TABLE information_schema.columns",
+    "INSERT INTO information_schema.schemata VALUES ('s')",
+    "INSERT INTO information_schema.schemata SELECT 's'",
+    "DELETE FROM information_schema.schemata",
+    "DELETE FROM information_schema.schemata s WHERE s.schema_name = 'default'",
+  ] {
+    query_err(&mut db, sql, "Cannot modify information_schema");
+  }
+  query_err(&mut db, "CREATE SCHEMA information_schema", "already exists");
+  // The views still work.
+  let rows = query(&mut db, "SELECT schema_name FROM information_schema.schemata ORDER BY 1");
+  assert_rows(&rows, &[&[Val::Text("default")], &[Val::Text("information_schema")]]);
+}
+
 //===========
 // CASE WHEN
 //===========

@@ -887,6 +887,16 @@ fn analysis_expand_unresolved(
   }
 }
 
+// Checks that the child of DELETE FROM is a table, optionally with a WHERE filter. A subquery is
+// not allowed: its rows are computed, so there are no stored rows to delete.
+fn assert_delete_target(child: &LogicalPlan) -> Res<()> {
+  match child {
+    LogicalPlan::Filter(_, ref child) => assert_delete_target(child),
+    LogicalPlan::TableScan(_, _, _) => Ok(()),
+    _ => Err(Error::SQLAnalysisError("DELETE FROM requires a table".to_string())),
+  }
+}
+
 fn analysis_resolve_nodes(
   session: &Session,
   txn: &TransactionRef,
@@ -946,6 +956,7 @@ fn analysis_resolve_nodes(
       }
     },
     LogicalPlan::UnresolvedDeleteFrom(ref child) => {
+      assert_delete_target(child)?;
       Ok(Some(LogicalPlan::DeleteFrom(child.clone())))
     },
     LogicalPlan::UnresolvedDropSchema(ref schema_name, cascade) => {

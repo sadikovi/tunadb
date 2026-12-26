@@ -1127,13 +1127,11 @@ fn scan_system_view(
 pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> Res<RowIter> {
   match plan {
     PhysicalPlan::CreateSchema(ref schema_name) => {
-      match catalog::create_schema(txn, schema_name.as_ref(), false) {
-        Ok(()) => Ok(RowIter::empty()),
-        Err(_) => unreachable!("Create schema {}: unexpected error", schema_name),
-      }
+      catalog::create_schema(txn, schema_name.as_ref(), false)?;
+      Ok(RowIter::empty())
     },
     PhysicalPlan::CreateTable(ref schema_name, ref table_name, ref fields) => {
-      match catalog::create_relation(
+      catalog::create_relation(
         txn,
         schema_name.as_ref(),
         table_name.as_ref(),
@@ -1141,10 +1139,8 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
         // TODO: remove clone.
         fields.as_ref().clone(),
         false
-      ) {
-        Ok(()) => Ok(RowIter::empty()),
-        Err(_) => unreachable!("Create table {}: unexpected error", table_name),
-      }
+      )?;
+      Ok(RowIter::empty())
     },
     PhysicalPlan::DeleteFrom(ref child) => {
       let mut node = child.as_ref();
@@ -1155,34 +1151,28 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
           other => unreachable!("DeleteFrom: unexpected plan node {:?}", other),
         }
       };
+      let mut set = catalog::get_relation_data_for_write(txn, &table_info)?;
       let rowid_idx = table_info.field_pos(catalog::INTERNAL_ROWID_COLUMN_NAME)
         .expect("_rowid_ column not found in table schema");
       let mut child_iter = execute(session, txn, child)?;
       let mut rows_affected = 0i64;
-      if let Some(mut set) = catalog::get_relation_data(txn, &table_info) {
-        while let Some(result) = child_iter.next() {
-          let row = result?;
-          set.del(&u64_u8!(row.get_i64(rowid_idx) as u64));
-          rows_affected += 1;
-        }
+      while let Some(result) = child_iter.next() {
+        let row = result?;
+        set.del(&u64_u8!(row.get_i64(rowid_idx) as u64));
+        rows_affected += 1;
       }
       let mut row = Row::new(1);
       row.set_i64(0, rows_affected);
       RowIter::from_vec(session.memory_pool(), "DeleteFrom", vec![row])
     },
     PhysicalPlan::DropSchema(ref schema_info, cascade) => {
-      match catalog::drop_schema(txn, schema_info.schema_name(), *cascade, false) {
-        Ok(()) => Ok(RowIter::empty()),
-        Err(_) => unreachable!("Drop schema {}: unexpected error", schema_info.schema_name()),
-      }
+      // Fails if the schema is not empty and there is no CASCADE.
+      catalog::drop_schema(txn, schema_info.schema_name(), *cascade, false)?;
+      Ok(RowIter::empty())
     },
     PhysicalPlan::DropTable(ref schema_info, ref table_info) => {
-      let schema_name = schema_info.schema_name();
-      let table_name = table_info.relation_name();
-      match catalog::drop_relation(txn, schema_name, table_name, false) {
-        Ok(()) => Ok(RowIter::empty()),
-        Err(_) => unreachable!("Drop table {}: unexpected error", table_name),
-      }
+      catalog::drop_relation(txn, schema_info.schema_name(), table_info.relation_name(), false)?;
+      Ok(RowIter::empty())
     },
     PhysicalPlan::Explain(extended, ref unresolved, ref resolved, ref physical) => {
       let mut lines: Vec<String> = Vec::new();
@@ -1209,10 +1199,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
     },
     PhysicalPlan::InsertInto(_, ref table_info, ref col_positions, ref query) => {
       let mut child_iter = execute(session, txn, query)?;
-      let mut set = match catalog::get_relation_data(txn, table_info) {
-        Some(set) => set,
-        None => catalog::create_relation_data(txn, table_info)?,
-      };
+      let mut set = catalog::get_relation_data_for_write(txn, table_info)?;
       let table_fields = table_info.relation_fields();
       let num_table_fields = table_fields.get().len();
       // Map each table column position to its source index, or None if omitted.
