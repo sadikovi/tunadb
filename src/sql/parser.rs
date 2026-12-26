@@ -917,8 +917,23 @@ impl<'a> Parser<'a> {
 
   #[inline]
   fn statement(&mut self) -> Res<LogicalPlan> {
+    let stmt = self.statement_body()?;
     // Each statement can have an optional `;` at the end.
     // We need to capture errors when there are extra tokens at the end of the statement.
+    if !self.matches(TokenType::SEMICOLON)? && !self.done() {
+      return Err(
+        self.error_at(
+          &self.current,
+          &format!("Unexpected token '{}'", self.current.value(&self.sql))
+        )
+      );
+    }
+    Ok(stmt)
+  }
+
+  // Parses a statement without the `;` at the end. EXPLAIN uses it for the statement it explains,
+  // the `;` belongs to EXPLAIN.
+  fn statement_body(&mut self) -> Res<LogicalPlan> {
     let mut stmt: Option<LogicalPlan> = None;
 
     if self.matches(TokenType::CREATE)? {
@@ -938,7 +953,7 @@ impl<'a> Parser<'a> {
     } else if self.matches(TokenType::EXPLAIN)? {
       let extended = self.matches(TokenType::EXTENDED)?;
       self.enter()?;
-      let inner = Rc::new(self.statement()?);
+      let inner = Rc::new(self.statement_body()?);
       self.leave();
       stmt = Some(LogicalPlan::UnresolvedExplain(extended, inner.clone(), inner))
     } else if self.matches(TokenType::INSERT)? {
@@ -956,28 +971,12 @@ impl<'a> Parser<'a> {
       }
     }
 
-    match stmt {
-      Some(stmt) => {
-        if !self.matches(TokenType::SEMICOLON)? && !self.done() {
-          Err(
-            self.error_at(
-              &self.current,
-              &format!("Unexpected token '{}'", self.current.value(&self.sql))
-            )
-          )
-        } else {
-          Ok(stmt)
-        }
-      },
-      None => {
-        Err(
-          self.error_at(
-            &self.current,
-            &format!("Unsupported token '{}'", self.current.value(&self.sql))
-          )
-        )
-      },
-    }
+    stmt.ok_or_else(|| {
+      self.error_at(
+        &self.current,
+        &format!("Unsupported token '{}'", self.current.value(&self.sql))
+      )
+    })
   }
 }
 
@@ -1040,6 +1039,25 @@ pub mod tests {
   #[should_panic(expected = "Unsupported token ';'")]
   fn test_parser_empty_query_semicolon() {
     assert_plan(";", empty());
+  }
+
+  #[test]
+  fn test_parser_explain_multiple_statements() {
+    for (sql, single) in [
+      ("explain select 1; select 2", ["explain select 1", "select 2"]),
+      ("select 1; explain select 2;", ["select 1", "explain select 2"]),
+      ("explain extended select 1; explain select 2;", [
+        "explain extended select 1", "explain select 2"
+      ]),
+      ("explain explain select 1; select 2;", ["explain explain select 1", "select 2"]),
+    ] {
+      let expected: Vec<LogicalPlan> = single.iter().flat_map(|x| parse(x).unwrap()).collect();
+      assert_plans(sql, expected);
+    }
+    // EXPLAIN is terminated by one semicolon, as the other statements.
+    assert_parse_error("explain select 1;;", "Unsupported token ';'");
+    assert_parse_error("explain; select 1", "Unsupported token ';'");
+    assert_parse_error("explain select 1 select 2", "Unexpected token 'select'");
   }
 
   // Asserts that the query cannot be parsed and that the error contains the message.
