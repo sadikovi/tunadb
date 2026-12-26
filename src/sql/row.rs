@@ -85,10 +85,12 @@ pub enum Row {
     var: Vec<Vec<u8>>,
   },
   // Buffer row is a read-only row that wraps the raw bytes from BTree.
+  // Fields are decoded when they are read, so the fields that a query does not use cost nothing.
   BufferRow {
     version: u8,
-    num_fields: usize,
+    num_fields: usize, // number of fields in `buf`
     buf: Vec<u8>,
+    row_id: Option<i64>, // BIGINT field that follows the fields in `buf`, never NULL
   },
 }
 
@@ -117,7 +119,17 @@ impl Row {
       buf.len(), fixed_len, nulls_len
     );
     let version = buf[buf.len() - 1]; // version is written last
-    Self::BufferRow { version, num_fields, buf }
+    Self::BufferRow { version, num_fields, buf, row_id: None }
+  }
+
+  // Creates a new row from the buffer, as `from_buf` does, with the row id as the last field.
+  // `num_fields` is the number of fields in the buffer, it does not include the row id.
+  pub fn from_buf_with_row_id(num_fields: usize, buf: Vec<u8>, id: i64) -> Self {
+    let mut row = Self::from_buf(num_fields, buf);
+    if let Self::BufferRow { ref mut row_id, .. } = row {
+      *row_id = Some(id);
+    }
+    row
   }
 
   // Row serialisation version.
@@ -134,7 +146,7 @@ impl Row {
   pub fn num_fields(&self) -> usize {
     match self {
       Row::MutableRow { num_fields, .. } => *num_fields,
-      Row::BufferRow { num_fields, .. } => *num_fields,
+      Row::BufferRow { num_fields, row_id, .. } => *num_fields + row_id.is_some() as usize,
     }
   }
 
@@ -145,6 +157,7 @@ impl Row {
   pub fn is_null(&self, i: usize) -> bool {
     match self {
       Row::MutableRow { ref nulls, .. } => nulls[i],
+      Row::BufferRow { num_fields, row_id: Some(_), .. } if i == *num_fields => false,
       Row::BufferRow { num_fields, ref buf, .. } => {
         let fixed_len = fixed_part_len(*num_fields);
         let nulls_len = nulls_part_len(*num_fields);
@@ -192,6 +205,7 @@ impl Row {
         assert_is_not_null(nulls, i);
         fixed[i] as i64
       },
+      Row::BufferRow { num_fields, row_id: Some(id), .. } if i == *num_fields => *id,
       Row::BufferRow { ref buf, .. } => {
         let slot = get_fixed_slot(buf, i);
         u8_u64!(slot) as i64
@@ -354,7 +368,7 @@ impl Row {
     }
   }
 
-  // Returns the serialised version of the row.
+  // Returns the serialised version of the row. The row id is not a part of it.
   #[inline]
   pub fn to_vec(self) -> Vec<u8> {
     match self {
@@ -549,6 +563,32 @@ mod tests {
     let row = Row::from_buf(0, vec![ROW_SERDE_VERSION_1]);
     assert_eq!(row.num_fields(), 0);
     assert_eq!(row.to_vec(), vec![ROW_SERDE_VERSION_1]);
+  }
+
+  #[test]
+  fn test_row_buffer_from_buf_with_row_id() {
+    // Fields that take a full byte of the null bits (8, 16) have no bit for the row id.
+    for num_fields in [0, 1, 7, 8, 9, 16] {
+      let mut row = Row::new(num_fields);
+      for i in 0..num_fields {
+        if i % 2 == 0 {
+          row.set_i64(i, i as i64);
+        }
+      }
+      let buf = row.to_vec();
+
+      let row = Row::from_buf_with_row_id(num_fields, buf.clone(), -5);
+      assert_eq!(row.num_fields(), num_fields + 1);
+      for i in 0..num_fields {
+        assert_eq!(row.is_null(i), i % 2 != 0, "field {} of {}", i, num_fields);
+        if i % 2 == 0 {
+          assert_eq!(row.get_i64(i), i as i64);
+        }
+      }
+      assert!(!row.is_null(num_fields));
+      assert_eq!(row.get_i64(num_fields), -5);
+      assert_eq!(row.to_vec(), buf);
+    }
   }
 
   #[test]

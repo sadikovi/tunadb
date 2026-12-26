@@ -609,17 +609,10 @@ impl Iterator for RowIter {
           ));
         }
         iter.next().map(|(key, data)| {
-          let user_row = Row::from_buf(table_info.relation_fields().len(), data);
-          let mut dst = Row::new(table_info.num_fields());
-          for (i, field) in table_info.relation_fields().get().iter().enumerate() {
-            copy_column(&user_row, i, &mut dst, i, field.data_type());
-          }
-          // Append values for internal fields. Currently only _rowid_ exists,
+          // Columns are decoded when they are read. The last field is the internal column _rowid_,
           // whose value is the B+tree key.
-          for i in 0..table_info.internal_fields().len() {
-            dst.set_i64(table_info.relation_fields().len() + i, u8_u64!(key) as i64);
-          }
-          Ok(dst)
+          let num_fields = table_info.relation_fields().len();
+          Ok(Row::from_buf_with_row_id(num_fields, data, u8_u64!(key) as i64))
         })
       },
     }
