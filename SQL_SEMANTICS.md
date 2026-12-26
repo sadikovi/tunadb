@@ -84,6 +84,8 @@ Any arithmetic or comparison operation with a NULL operand produces NULL at runt
 
 The bold cells are short-circuit results where one operand dominates. These apply at runtime. The type system does not track short-circuit behaviour — nullability is always conservatively propagated at analysis time.
 
+**Evaluation order.** The left operand is evaluated first. The right operand is not evaluated if the left one decides the result: `FALSE AND x` is `FALSE` and `TRUE OR x` is `TRUE`, even if `x` would fail. A condition can therefore guard the next one: `b <> 0 AND a / b > 1` does not fail with a division by zero. A `NULL` on the left does not decide the result, so the right operand is evaluated. PostgreSQL does not guarantee the order.
+
 ### 2.7 Filter / WHERE and NULL
 
 A `WHERE` or `FILTER` clause passes a row if and only if the predicate evaluates to `TRUE`. Rows where the predicate evaluates to `NULL` or `FALSE` are excluded.

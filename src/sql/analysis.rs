@@ -1184,7 +1184,6 @@ fn analysis_resolve_nodes(
       };
       plan_aggregate(groups, &select, having.as_ref(), child).map(Some)
     },
-    // These nodes are parsed but not analysed or executed yet.
     LogicalPlan::UnresolvedJoin(join_type, ref condition, ref left, ref right) => {
       // The condition sees the columns of both children, as the parents of the join will.
       let input = join_output(*join_type, left.output()?, right.output()?)?;

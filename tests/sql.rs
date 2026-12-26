@@ -3086,3 +3086,23 @@ fn test_order_by_aggregate_explain() {
   let aggregate = text.find("Aggregate").expect("Aggregate");
   assert!(project < sort && sort < aggregate, "{}", text);
 }
+
+#[test]
+fn test_and_or_short_circuit() {
+  let mut db = setup();
+  query_txn_commit(&mut db, &[
+    "CREATE TABLE u (a INT, b INT)",
+    "INSERT INTO u VALUES (10, 5), (20, 0), (30, 40)",
+  ]);
+
+  let rows = query(&mut db, "SELECT a FROM u WHERE b <> 0 AND a / b > 1");
+  assert_rows(&rows, &[&[Val::Int(10)]]);
+  let rows = query(&mut db, "SELECT a FROM u WHERE b = 0 OR a / b > 1 ORDER BY a");
+  assert_rows(&rows, &[&[Val::Int(10)], &[Val::Int(20)]]);
+  let rows = query(&mut db, "SELECT x.a FROM u x JOIN u y ON x.b <> 0 AND y.a / x.b = 6");
+  assert_rows(&rows, &[&[Val::Int(10)]]);
+
+  // The left operand is always evaluated. The sort reads all rows, so execute returns the error.
+  let sql = "SELECT a FROM u WHERE a / b > 1 AND b <> 0 ORDER BY a";
+  query_err(&mut db, sql, "Division by zero");
+}

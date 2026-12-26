@@ -58,6 +58,28 @@ fn set_value(row: &mut Row, idx: usize, value: &ExprEvalResult) {
   }
 }
 
+// Truncates the value toward zero and returns None if the result does not fit in INT (§4.2).
+// The bounds are checked after truncation, and before `as`, which saturates. NaN is out of range.
+fn truncate_to_i32(value: f64) -> Option<i32> {
+  let value = value.trunc();
+  if value >= i32::MIN as f64 && value <= i32::MAX as f64 {
+    Some(value as i32)
+  } else {
+    None
+  }
+}
+
+// The same as `truncate_to_i32` for BIGINT.
+fn truncate_to_i64(value: f64) -> Option<i64> {
+  let value = value.trunc();
+  // i64::MAX is not representable as f64 and rounds up to 2^63, which is already out of range.
+  if value >= i64::MIN as f64 && value < i64::MAX as f64 {
+    Some(value as i64)
+  } else {
+    None
+  }
+}
+
 // Reads the column at position `idx` of `row` as the given type.
 fn read_column(row: &Row, idx: usize, tpe: &Type) -> Res<ExprEvalResult> {
   if row.is_null(idx) {
@@ -108,14 +130,16 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
       }
     },
     Expression::Alias(ref child, _) => expr_eval(child, row),
+    // The right operand is not evaluated when the left one is FALSE (§2.6).
     Expression::And(ref left, ref right) => {
       let lvalue = expr_eval(left, row)?;
+      if lvalue == ExprEvalResult::Bool(false) {
+        return Ok(lvalue);
+      }
       let rvalue = expr_eval(right, row)?;
       match (lvalue, rvalue) {
-        // FALSE short-circuits: FALSE AND NULL = FALSE (§2.6).
-        (ExprEvalResult::Bool(false), _) | (_, ExprEvalResult::Bool(false)) => {
-          Ok(ExprEvalResult::Bool(false))
-        },
+        // NULL AND FALSE = FALSE (§2.6).
+        (_, ExprEvalResult::Bool(false)) => Ok(ExprEvalResult::Bool(false)),
         (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
         (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l && r)),
         (l, r) => unreachable!("And: unexpected type combination {:?} AND {:?}", l, r),
@@ -168,23 +192,14 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
           t => unreachable!("Cast: unexpected type combination BigInt({}) as {:?}", v, t),
         },
         ExprEvalResult::Float(v) => match tpe.as_ref() {
-          // Widen to f64 first so the range comparisons use exact f64 boundaries.
-          // Rust's `as` truncates toward zero; we must check bounds before casting
-          // because out-of-range `as` saturates rather than errors (§4.2).
-          Type::INT => {
-            let v64 = v as f64;
-            if !v64.is_finite() || v64 < i32::MIN as f64 || v64 > i32::MAX as f64 {
-              return Err(Error::SQLExecutionError(format!("Cast {} as INT out of range", v)));
-            }
-            Ok(ExprEvalResult::Int(v as i32))
+          // Widening to f64 is exact.
+          Type::INT => match truncate_to_i32(v as f64) {
+            Some(value) => Ok(ExprEvalResult::Int(value)),
+            None => Err(Error::SQLExecutionError(format!("Cast {} as INT out of range", v))),
           },
-          Type::BIGINT => {
-            let v64 = v as f64;
-            // Upper bound: i64::MAX as f64 rounds up to 2^63, so use +1 to detect overflow.
-            if !v64.is_finite() || v64 < i64::MIN as f64 || v64 >= (i64::MAX as f64) + 1.0 {
-              return Err(Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", v)));
-            }
-            Ok(ExprEvalResult::BigInt(v as i64))
+          Type::BIGINT => match truncate_to_i64(v as f64) {
+            Some(value) => Ok(ExprEvalResult::BigInt(value)),
+            None => Err(Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", v))),
           },
           Type::FLOAT => Ok(ExprEvalResult::Float(v)),
           Type::DOUBLE => Ok(ExprEvalResult::Double(v as f64)),
@@ -192,17 +207,13 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
           t => unreachable!("Cast: unexpected type combination Float({}) as {:?}", v, t),
         },
         ExprEvalResult::Double(v) => match tpe.as_ref() {
-          Type::INT => {
-            if !v.is_finite() || v < i32::MIN as f64 || v > i32::MAX as f64 {
-              return Err(Error::SQLExecutionError(format!("Cast {} as INT out of range", v)));
-            }
-            Ok(ExprEvalResult::Int(v as i32))
+          Type::INT => match truncate_to_i32(v) {
+            Some(value) => Ok(ExprEvalResult::Int(value)),
+            None => Err(Error::SQLExecutionError(format!("Cast {} as INT out of range", v))),
           },
-          Type::BIGINT => {
-            if !v.is_finite() || v < i64::MIN as f64 || v >= (i64::MAX as f64) + 1.0 {
-              return Err(Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", v)));
-            }
-            Ok(ExprEvalResult::BigInt(v as i64))
+          Type::BIGINT => match truncate_to_i64(v) {
+            Some(value) => Ok(ExprEvalResult::BigInt(value)),
+            None => Err(Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", v))),
           },
           Type::FLOAT => Ok(ExprEvalResult::Float(v as f32)),
           Type::DOUBLE => Ok(ExprEvalResult::Double(v)),
@@ -358,14 +369,16 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
       compare(left, right, row, |ordering| ordering != Ordering::Equal)
     },
     Expression::Null => Ok(ExprEvalResult::Null),
+    // The right operand is not evaluated when the left one is TRUE (§2.6).
     Expression::Or(ref left, ref right) => {
       let lvalue = expr_eval(left, row)?;
+      if lvalue == ExprEvalResult::Bool(true) {
+        return Ok(lvalue);
+      }
       let rvalue = expr_eval(right, row)?;
       match (lvalue, rvalue) {
-        // TRUE short-circuits: TRUE OR NULL = TRUE (§2.6).
-        (ExprEvalResult::Bool(true), _) | (_, ExprEvalResult::Bool(true)) => {
-          Ok(ExprEvalResult::Bool(true))
-        },
+        // NULL OR TRUE = TRUE (§2.6).
+        (_, ExprEvalResult::Bool(true)) => Ok(ExprEvalResult::Bool(true)),
         (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
         (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l || r)),
         (l, r) => unreachable!("Or: unexpected type combination {:?} OR {:?}", l, r),
@@ -1634,6 +1647,26 @@ mod tests {
   }
 
   #[test]
+  fn test_and_or_short_circuit() {
+    let fails = || equals(divide(int(1), int(0)), int(1));
+
+    assert_eq!(eval(and(boolean(false), fails())), ExprEvalResult::Bool(false));
+    assert_eq!(eval(or(boolean(true), fails())), ExprEvalResult::Bool(true));
+
+    // The right operand is needed, or the operand on the left fails.
+    for expr in [
+      and(boolean(true), fails()),
+      and(null(), fails()),
+      and(fails(), boolean(false)),
+      or(boolean(false), fails()),
+      or(null(), fails()),
+      or(fails(), boolean(true)),
+    ] {
+      assert_eq!(eval_err(expr), Error::SQLExecutionError("Division by zero".to_string()));
+    }
+  }
+
+  #[test]
   fn test_not() {
     assert_eq!(eval(not(boolean(true))),  ExprEvalResult::Bool(false));
     assert_eq!(eval(not(boolean(false))), ExprEvalResult::Bool(true));
@@ -1735,6 +1768,47 @@ mod tests {
   fn test_cast_float_to_int_out_of_range() {
     let err = eval_err(cast(float(f32::INFINITY), Type::INT));
     assert!(matches!(err, Error::SQLExecutionError(_)));
+  }
+
+  #[test]
+  fn test_cast_to_int_truncates_before_range_check() {
+    for (value, expected) in [
+      (2147483647.5, i32::MAX),
+      (-2147483648.5, i32::MIN),
+      (1.9, 1),
+      (-1.9, -1),
+      (-0.5, 0),
+    ] {
+      assert_eq!(eval(cast(double(value), Type::INT)), ExprEvalResult::Int(expected));
+    }
+    assert_eq!(eval(cast(float(-1.9), Type::INT)), ExprEvalResult::Int(-1));
+    assert_eq!(eval(cast(float(-2147483648.0), Type::INT)), ExprEvalResult::Int(i32::MIN));
+
+    for value in [2147483648.0, -2147483649.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let err = eval_err(cast(double(value), Type::INT));
+      assert_eq!(err, Error::SQLExecutionError(format!("Cast {} as INT out of range", value)));
+    }
+    // The closest FLOAT to i32::MAX is 2^31.
+    assert!(matches!(
+      eval_err(cast(float(2147483647.0), Type::INT)),
+      Error::SQLExecutionError(_)
+    ));
+  }
+
+  #[test]
+  fn test_cast_to_bigint_range() {
+    // The largest DOUBLE below 2^63.
+    let max = 9223372036854774784;
+    assert_eq!(eval(cast(double(max as f64), Type::BIGINT)), ExprEvalResult::BigInt(max));
+    assert_eq!(eval(cast(double(-1.9), Type::BIGINT)), ExprEvalResult::BigInt(-1));
+    assert_eq!(eval(cast(float(-1.9), Type::BIGINT)), ExprEvalResult::BigInt(-1));
+    let min = i64::MIN as f64;
+    assert_eq!(eval(cast(double(min), Type::BIGINT)), ExprEvalResult::BigInt(i64::MIN));
+
+    for value in [-min, min * 1.5, f64::NAN, f64::INFINITY] {
+      let err = eval_err(cast(double(value), Type::BIGINT));
+      assert_eq!(err, Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", value)));
+    }
   }
 
   #[test]

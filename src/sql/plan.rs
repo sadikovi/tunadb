@@ -592,7 +592,7 @@ impl TreeNode<Expression> for Expression {
       Expression::Cast(ref expr, ref tpe) => {
         write!(f, "cast(")?;
         expr.display(f)?;
-        write!(f, "{})", tpe)
+        write!(f, " as {})", tpe)
       },
       Expression::Concat(ref left, ref right) => display_binary!(f, left, "||", right),
       Expression::ColumnRef(_, ref table_info, _, ref index) => {
@@ -3039,6 +3039,12 @@ pub mod tests {
     let output = plan.output().unwrap();
     assert_eq!(output.len(), 1);
     assert!(matches!(&output[0].1, Expression::InputRef(0, _, _, false)));
+  }
+
+  #[test]
+  fn test_plan_cast_display() {
+    let expr = cast(input_ref(0, "a", Type::INT, true), Type::BIGINT);
+    assert_eq!(trees::plan_output(&expr), "cast(a:#0:INT as BIGINT)");
   }
 
   #[test]
