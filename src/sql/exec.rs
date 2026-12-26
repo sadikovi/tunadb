@@ -472,6 +472,7 @@ pub enum RowIter {
   EmptyIter,
   FromVecIter { rows: Vec<Row>, reservation: Reservation },
   FilterIter { is_stopped: bool, expr: Rc<Expression>, parent: Box<RowIter> },
+  JoinIter { is_stopped: bool, join: Box<NestedLoopJoin> },
   LimitIter { is_stopped: bool, limit: usize, parent: Box<RowIter> },
   ProjectIter { is_stopped: bool, exprs: Rc<Vec<Expression>>, parent: Box<RowIter> },
   ScanIter { table_info: Rc<RelationInfo>, iter: BTreeIter },
@@ -560,6 +561,14 @@ impl Iterator for RowIter {
         }
 
         None
+      },
+      RowIter::JoinIter { ref mut is_stopped, join } => {
+        if *is_stopped {
+          return None;
+        }
+        let row = join.next_row().transpose();
+        *is_stopped = !matches!(row, Some(Ok(_)));
+        row
       },
       RowIter::LimitIter { ref mut is_stopped, ref mut limit, parent } => {
         if *limit > 0 && !*is_stopped {
@@ -650,54 +659,108 @@ fn copy_columns(src: &Row, dst: &mut Row, offset: usize, types: &[Type]) {
 // Joins the rows of `left` and `right` with a nested loop (SQL_SEMANTICS.md section 18). A joined
 // row is the columns of the left row followed by the columns of the right row, `condition` is
 // evaluated against it and None matches every pair.
-// This is a blocking operator: the right side is read into memory once, and the joined rows are
-// buffered, both charged to the memory pool. Rows are returned in the order of the left side,
-// followed by the right rows that have no match for RIGHT and FULL joins.
+// The right side is read into memory once, and is charged to the memory pool. The left side is
+// read one row at a time, when the joined rows are read. Rows are returned in the order of the left
+// side, followed by the right rows that have no match for RIGHT and FULL joins.
 fn join_rows(
   pool: &Rc<MemoryPool>,
   join_type: JoinType,
-  condition: Option<&Expression>,
-  left_types: &[Type],
-  right_types: &[Type],
+  condition: Option<Rc<Expression>>,
+  left_types: Vec<Type>,
+  right_types: Vec<Type>,
   left: RowIter,
   right: RowIter,
 ) -> Res<RowIter> {
   let mut reservation = pool.reservation("Join");
-  let preserves_left = matches!(join_type, JoinType::Left | JoinType::Full);
-  let preserves_right = matches!(join_type, JoinType::Right | JoinType::Full);
-  let width = left_types.len() + right_types.len();
-
   let mut right_rows: Vec<Row> = Vec::new();
-  let mut right_bytes = 0usize;
   for result in right {
     let row = result?;
-    let cost = row.mem_size();
     // TODO: partition both sides by the join key and join the partitions one by one.
-    reservation.grow_or_spill(cost);
-    right_bytes += cost;
+    reservation.grow_or_spill(row.mem_size());
     right_rows.push(row);
   }
 
-  let mut right_matched = vec![false; right_rows.len()];
-  let mut joined_rows: Vec<Row> = Vec::new();
-  let mut push = |reservation: &mut Reservation, row: Row| {
-    let cost = row.mem_size();
-    reservation.grow_or_spill(cost);
-    joined_rows.push(row);
+  let join = NestedLoopJoin {
+    preserves_left: matches!(join_type, JoinType::Left | JoinType::Full),
+    preserves_right: matches!(join_type, JoinType::Right | JoinType::Full),
+    condition,
+    left_types,
+    right_types,
+    left,
+    right_matched: vec![false; right_rows.len()],
+    right_rows,
+    current: None,
+    right_pos: 0,
+    is_left_done: false,
+    _reservation: reservation,
   };
+  Ok(RowIter::JoinIter { is_stopped: false, join: Box::new(join) })
+}
 
-  for result in left {
-    let left_row = result?;
-    // The left columns stay in the scratch row, the right ones are replaced for every pair.
-    let mut scratch = Row::new(width);
-    copy_columns(&left_row, &mut scratch, 0, left_types);
+// State of a join between the calls that return its rows, see `join_rows`.
+// Public only because it is a part of RowIter, which is a public enum.
+pub struct NestedLoopJoin {
+  preserves_left: bool, // return the left rows without a match, LEFT and FULL joins
+  preserves_right: bool, // return the right rows without a match, RIGHT and FULL joins
+  condition: Option<Rc<Expression>>,
+  left_types: Vec<Type>,
+  right_types: Vec<Type>,
+  left: RowIter,
+  right_rows: Vec<Row>,
+  right_matched: Vec<bool>, // whether each of the right rows has had a match
+  // The left row that is being joined: the joined row with its columns, and whether it has had a
+  // match. The right columns are replaced for every pair.
+  current: Option<(Row, bool)>,
+  right_pos: usize, // position of the next right row
+  is_left_done: bool, // all of the left rows have been joined
+  _reservation: Reservation, // memory of the right rows, released when the join is dropped
+}
 
-    let mut matched = false;
-    for (i, right_row) in right_rows.iter().enumerate() {
-      copy_columns(right_row, &mut scratch, left_types.len(), right_types);
-      let is_match = match condition {
+impl NestedLoopJoin {
+  // Returns the next joined row, or None if there are no more rows.
+  fn next_row(&mut self) -> Res<Option<Row>> {
+    while !self.is_left_done {
+      if self.current.is_some() {
+        if let Some(row) = self.next_pair()? {
+          return Ok(Some(row));
+        }
+      }
+      // All of the pairs of the current left row have been returned, move to the next one.
+      self.right_pos = 0;
+      match self.left.next() {
+        Some(left_row) => {
+          let mut joined = Row::new(self.left_types.len() + self.right_types.len());
+          copy_columns(&left_row?, &mut joined, 0, &self.left_types);
+          self.current = Some((joined, false));
+        },
+        None => self.is_left_done = true,
+      }
+    }
+
+    // Return the right rows that have no match, the left columns are NULL.
+    while self.preserves_right && self.right_pos < self.right_rows.len() {
+      let i = self.right_pos;
+      self.right_pos += 1;
+      if !self.right_matched[i] {
+        let mut joined = Row::new(self.left_types.len() + self.right_types.len());
+        copy_columns(&self.right_rows[i], &mut joined, self.left_types.len(), &self.right_types);
+        return Ok(Some(joined));
+      }
+    }
+    Ok(None)
+  }
+
+  // Returns the next row for the current left row, or None if there are no more of them.
+  fn next_pair(&mut self) -> Res<Option<Row>> {
+    let Some((mut joined, mut has_match)) = self.current.take() else { return Ok(None) };
+
+    while self.right_pos < self.right_rows.len() {
+      let i = self.right_pos;
+      self.right_pos += 1;
+      copy_columns(&self.right_rows[i], &mut joined, self.left_types.len(), &self.right_types);
+      let is_match = match self.condition {
         None => true,
-        Some(condition) => match expr_eval(condition, &scratch)? {
+        Some(ref condition) => match expr_eval(condition, &joined)? {
           ExprEvalResult::Bool(value) => value,
           // A NULL condition does not match (SQL_SEMANTICS.md section 18.2).
           ExprEvalResult::Null => false,
@@ -705,34 +768,22 @@ fn join_rows(
         },
       };
       if is_match {
-        matched = true;
-        right_matched[i] = true;
-        push(&mut reservation, scratch.clone());
+        has_match = true;
+        self.right_matched[i] = true;
+        let row = joined.clone();
+        self.current = Some((joined, has_match));
+        return Ok(Some(row));
       }
     }
 
-    if !matched && preserves_left {
-      // The right columns are NULL.
-      let mut row = Row::new(width);
-      copy_columns(&left_row, &mut row, 0, left_types);
-      push(&mut reservation, row);
-    }
-  }
-
-  if preserves_right {
-    for (i, right_row) in right_rows.iter().enumerate() {
-      if !right_matched[i] {
-        let mut row = Row::new(width);
-        copy_columns(right_row, &mut row, left_types.len(), right_types);
-        push(&mut reservation, row);
+    if !has_match && self.preserves_left {
+      for i in 0..self.right_types.len() {
+        joined.set_null(self.left_types.len() + i, true);
       }
+      return Ok(Some(joined));
     }
+    Ok(None)
   }
-
-  // The right rows are no longer needed, only the joined rows stay reserved.
-  drop(right_rows);
-  reservation.shrink(right_bytes);
-  Ok(RowIter::from_reserved(joined_rows, reservation))
 }
 
 // Drains `child`, orders its rows by `keys`, and returns an iterator over the sorted rows.
@@ -1236,9 +1287,9 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       join_rows(
         session.memory_pool(),
         *join_type,
-        condition.as_deref(),
-        &left_types,
-        &right_types,
+        condition.clone(),
+        left_types,
+        right_types,
         left_iter,
         right_iter,
       )
@@ -2995,9 +3046,9 @@ mod tests {
     let iter = join_rows(
       &pool,
       join_type,
-      condition,
-      &[Type::INT],
-      &[Type::INT],
+      condition.cloned().map(Rc::new),
+      vec![Type::INT],
+      vec![Type::INT],
       vec_iter(left_rows),
       vec_iter(right_rows),
     ).unwrap();
@@ -3167,7 +3218,7 @@ mod tests {
 
     let pool = MemoryPool::new(usize::MAX);
     let iter = join_rows(
-      &pool, JoinType::Cross, None, &left_types, &right_types,
+      &pool, JoinType::Cross, None, left_types.to_vec(), right_types.to_vec(),
       vec_iter(vec![left]), vec_iter(vec![right])
     ).unwrap();
     let rows = collect_rows(iter);
@@ -3195,7 +3246,7 @@ mod tests {
     };
     let pool = MemoryPool::new(usize::MAX);
     let iter = join_rows(
-      &pool, JoinType::Full, Some(&boolean(false)), &types, &types,
+      &pool, JoinType::Full, Some(Rc::new(boolean(false))), types.to_vec(), types.to_vec(),
       vec_iter(vec![make("left", 1.5)]), vec_iter(vec![make("right", 2.5)])
     ).unwrap();
     let rows = collect_rows(iter);
@@ -3221,7 +3272,7 @@ mod tests {
     };
     let pool = MemoryPool::new(usize::MAX);
     let iter = join_rows(
-      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT],
+      &pool, JoinType::Cross, None, vec![Type::INT], vec![Type::INT],
       vec_iter(vec![with_rowid(1, 100)]), vec_iter(vec![with_rowid(2, 200)])
     ).unwrap();
     let rows = collect_rows(iter);
@@ -3236,11 +3287,14 @@ mod tests {
     // 1 / l fails for l = 0.
     let condition = equals(divide(int(1), input_ref(0, "l", Type::INT, true)), int(1));
     let pool = MemoryPool::new(usize::MAX);
-    let result = join_rows(
-      &pool, JoinType::Inner, Some(&condition), &[Type::INT], &[Type::INT],
-      vec_iter(vec![int_row(1), int_row(0)]), vec_iter(vec![int_row(5)])
-    );
-    assert!(result.is_err());
+    // The first left row matches and is returned before the error.
+    let mut iter = join_rows(
+      &pool, JoinType::Full, Some(Rc::new(condition)), vec![Type::INT], vec![Type::INT],
+      vec_iter(vec![int_row(1), int_row(0), int_row(1)]), vec_iter(vec![int_row(5)])
+    ).unwrap();
+    assert!(iter.next().unwrap().is_ok());
+    assert!(iter.next().unwrap().is_err());
+    assert!(iter.next().is_none(), "nothing is returned after the error");
   }
 
   #[test]
@@ -3255,12 +3309,13 @@ mod tests {
       );
       filter
     };
+    let mut iter = join_rows(
+      &pool, JoinType::Cross, None, vec![Type::INT], vec![Type::INT], failing(), vec_iter(vec![])
+    ).unwrap();
+    assert!(iter.next().unwrap().is_err(), "the left side fails");
+    assert!(iter.next().is_none(), "nothing is returned after the error");
     let result = join_rows(
-      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT], failing(), vec_iter(vec![])
-    );
-    assert!(result.is_err(), "the left side fails");
-    let result = join_rows(
-      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT], vec_iter(vec![]), failing()
+      &pool, JoinType::Cross, None, vec![Type::INT], vec![Type::INT], vec_iter(vec![]), failing()
     );
     assert!(result.is_err(), "the right side fails");
   }
@@ -3271,17 +3326,16 @@ mod tests {
     let pool = MemoryPool::new(usize::MAX);
     let rows = |n: i32| (0..n).map(int_row).collect::<Vec<_>>();
     let mut iter = join_rows(
-      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT],
+      &pool, JoinType::Cross, None, vec![Type::INT], vec![Type::INT],
       vec_iter(rows(10)), vec_iter(rows(10))
     ).unwrap();
-    // The right rows are released, the 100 joined rows stay charged until they are consumed.
+    // Only the right rows are charged, the joined rows are returned one by one.
     let held = pool.used();
     assert!(held > 0);
-    iter.next().unwrap().unwrap();
-    assert!(pool.used() < held);
+    assert_eq!(iter.by_ref().count(), 100);
+    assert_eq!(pool.peak(), held);
     drop(iter);
     assert_eq!(pool.used(), 0);
-    assert!(pool.peak() >= held, "the right side was charged while joining");
   }
 
   #[test]
@@ -3291,22 +3345,22 @@ mod tests {
     let pool = MemoryPool::new(1024);
     let right = (0..100).map(int_row).collect();
     let _ = join_rows(
-      &pool, JoinType::Inner, None, &[Type::INT], &[Type::INT],
+      &pool, JoinType::Inner, None, vec![Type::INT], vec![Type::INT],
       vec_iter(vec![int_row(1)]), vec_iter(right)
     );
   }
 
   #[test]
-  #[should_panic(expected = "Spill to disk is not implemented: Join needed")]
-  fn test_join_rows_result_exceeding_the_pool_aborts() {
+  fn test_join_rows_result_can_exceed_the_pool() {
     use crate::sql::plan::JoinType;
-    // The right side fits, the cross product does not.
+    // The right side fits, the cross product would not.
     let pool = MemoryPool::new(8 * 1024);
     let side = || (0..20).map(int_row).collect::<Vec<_>>();
-    let _ = join_rows(
-      &pool, JoinType::Cross, None, &[Type::INT], &[Type::INT],
+    let iter = join_rows(
+      &pool, JoinType::Cross, None, vec![Type::INT], vec![Type::INT],
       vec_iter(side()), vec_iter(side())
-    );
+    ).unwrap();
+    assert_eq!(collect_rows(iter).len(), 400);
   }
 
   #[test]

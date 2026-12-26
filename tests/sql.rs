@@ -19,7 +19,7 @@ fn _execute_commit(db: &mut Database, stmts: &[&str]) -> Res<Vec<Row>> {
     for (i, sql) in stmts.iter().enumerate() {
       let result = txn.execute(sql)?;
       if i == stmts.len() - 1 {
-        rows = result.rows.map(|r| r.unwrap()).collect();
+        rows = result.rows.collect::<Res<Vec<Row>>>()?;
       }
     }
     Ok(rows)
@@ -2999,6 +2999,39 @@ fn test_join_sees_changes_of_its_transaction() {
     &query(&mut db, "SELECT count(*) FROM emp e JOIN dept d ON e.dept = d.id"),
     &[&[Val::BigInt(4)]]
   );
+}
+
+#[test]
+fn test_join_result_is_a_snapshot() {
+  // The left side is read lazily, after the rows of both tables have been deleted.
+  let mut db = setup();
+  setup_large_table(&mut db, 3000);
+  let result = db.with_transaction(|txn| {
+    let result = txn.execute(
+      "SELECT x.a, y.b FROM t x LEFT JOIN (SELECT 1 AS b) y ON x.a = y.b"
+    )?;
+    txn.execute("DELETE FROM t")?;
+    let rows = result.rows.collect::<Res<Vec<Row>>>()?;
+    assert_eq!(rows.len(), 3000);
+    assert_eq!(rows.iter().filter(|row| !row.is_null(1)).count(), 1);
+
+    let count = txn.execute("SELECT count(*) FROM t")?.rows.next().unwrap()?;
+    assert_eq!(count.get_i64(0), 0);
+    txn.execute("INSERT INTO t VALUES (1, 'one')")?;
+    txn.execute("SELECT x.a FROM t x CROSS JOIN t y")
+  }).unwrap();
+  assert_result_not_valid(result.rows, "join");
+}
+
+#[test]
+fn test_join_with_limit_does_not_read_all_rows() {
+  // The condition fails for the second left row, which is not needed.
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE l (a INT)");
+  query(&mut db, "INSERT INTO l VALUES (1), (0)");
+  let join = "SELECT x.a FROM l x JOIN (SELECT 1 AS b) y ON 1 / x.a = y.b";
+  assert_eq!(query(&mut db, &format!("{} LIMIT 1", join)).len(), 1);
+  query_err(&mut db, join, "Division by zero");
 }
 
 #[test]

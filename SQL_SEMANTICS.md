@@ -589,7 +589,7 @@ For `LEFT` and `FULL` joins every column of the right side is nullable, and for 
 
 ### 18.6 Memory
 
-The join is a nested loop: the right side is read into memory once, and the result is built in memory, both accounted against the query memory pool. Spilling to disk is not implemented: a join that exceeds the pool aborts with a "spill to disk is not implemented" error.
+The join is a nested loop: the right side is read into memory once, accounted against the query memory pool. The left side is read row by row while the result is read, so the result is not kept in memory, and with `LIMIT` the remaining left rows are not read. Spilling to disk is not implemented: a join whose right side exceeds the pool aborts with a "spill to disk is not implemented" error.
 
 ---
 
