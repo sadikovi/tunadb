@@ -381,7 +381,7 @@ Identifier resolution follows the output schema of the child plan node. An ident
 
 ### 14.1 Default subquery alias
 
-A subquery without an explicit alias is assigned the internal alias `__subquery__`.
+A subquery without an explicit alias is assigned the internal alias `?subquery?`.
 
 ### 14.2 Column qualification
 

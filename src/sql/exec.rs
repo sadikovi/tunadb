@@ -109,6 +109,24 @@ fn parse_float<T>(text: &str, tpe: &Type) -> Res<T> where T: Copy + FromStr + In
   }
 }
 
+// Copies the column at position `src_idx` of `src` into the column at position `dst_idx` of `dst`.
+// Unlike `read_column` and `set_value`, it does not allocate memory for TEXT.
+fn copy_column(src: &Row, src_idx: usize, dst: &mut Row, dst_idx: usize, tpe: &Type) {
+  if src.is_null(src_idx) {
+    dst.set_null(dst_idx, true);
+    return;
+  }
+  match tpe {
+    Type::BOOL => dst.set_bool(dst_idx, src.get_bool(src_idx)),
+    Type::INT => dst.set_i32(dst_idx, src.get_i32(src_idx)),
+    Type::BIGINT => dst.set_i64(dst_idx, src.get_i64(src_idx)),
+    Type::FLOAT => dst.set_f32(dst_idx, src.get_f32(src_idx)),
+    Type::DOUBLE => dst.set_f64(dst_idx, src.get_f64(src_idx)),
+    Type::TEXT => dst.set_str(dst_idx, src.get_str(src_idx)),
+    tpe => unreachable!("Column copy: unsupported column type {:?}", tpe),
+  }
+}
+
 // Reads the column at position `idx` of `row` as the given type.
 fn read_column(row: &Row, idx: usize, tpe: &Type) -> Res<ExprEvalResult> {
   if row.is_null(idx) {
@@ -629,18 +647,7 @@ impl Iterator for RowIter {
           let user_row = Row::from_buf(table_info.relation_fields().len(), data);
           let mut dst = Row::new(table_info.num_fields());
           for (i, field) in table_info.relation_fields().get().iter().enumerate() {
-            if !user_row.is_null(i) {
-              match field.data_type() {
-                Type::BOOL => dst.set_bool(i, user_row.get_bool(i)),
-                Type::INT => dst.set_i32(i, user_row.get_i32(i)),
-                Type::BIGINT => dst.set_i64(i, user_row.get_i64(i)),
-                Type::FLOAT => dst.set_f32(i, user_row.get_f32(i)),
-                Type::DOUBLE => dst.set_f64(i, user_row.get_f64(i)),
-                Type::TEXT => dst.set_str(i, user_row.get_str(i)),
-                Type::NULL => {},
-                Type::STRUCT(_) => unreachable!("ScanIter: STRUCT fields are not supported"),
-              }
-            }
+            copy_column(&user_row, i, &mut dst, i, field.data_type());
           }
           // Append values for internal fields. Currently only _rowid_ exists,
           // whose value is the B+tree key.
@@ -676,11 +683,10 @@ fn column_types(fields: &Fields) -> Vec<Type> {
 
 // Copies the columns `0..types.len()` of `src` into `dst` starting at the column `offset`. Columns
 // of `src` after those, such as the internal ones of a table row, are not copied.
-fn copy_columns(src: &Row, dst: &mut Row, offset: usize, types: &[Type]) -> Res<()> {
+fn copy_columns(src: &Row, dst: &mut Row, offset: usize, types: &[Type]) {
   for (i, tpe) in types.iter().enumerate() {
-    set_value(dst, offset + i, &read_column(src, i, tpe)?);
+    copy_column(src, i, dst, offset + i, tpe);
   }
-  Ok(())
 }
 
 // Joins the rows of `left` and `right` with a nested loop (SQL_SEMANTICS.md section 18). A joined
@@ -730,11 +736,11 @@ fn join_rows(
     let left_row = result?;
     // The left columns stay in the scratch row, the right ones are replaced for every pair.
     let mut scratch = Row::new(width);
-    copy_columns(&left_row, &mut scratch, 0, left_types)?;
+    copy_columns(&left_row, &mut scratch, 0, left_types);
 
     let mut matched = false;
     for (i, right_row) in right_rows.iter().enumerate() {
-      copy_columns(right_row, &mut scratch, left_types.len(), right_types)?;
+      copy_columns(right_row, &mut scratch, left_types.len(), right_types);
       let is_match = match condition {
         None => true,
         Some(condition) => match expr_eval(condition, &scratch)? {
@@ -754,7 +760,7 @@ fn join_rows(
     if !matched && preserves_left {
       // The right columns are NULL.
       let mut row = Row::new(width);
-      copy_columns(&left_row, &mut row, 0, left_types)?;
+      copy_columns(&left_row, &mut row, 0, left_types);
       push(&mut reservation, row);
     }
   }
@@ -763,7 +769,7 @@ fn join_rows(
     for (i, right_row) in right_rows.iter().enumerate() {
       if !right_matched[i] {
         let mut row = Row::new(width);
-        copy_columns(right_row, &mut row, left_types.len(), right_types)?;
+        copy_columns(right_row, &mut row, left_types.len(), right_types);
         push(&mut reservation, row);
       }
     }
@@ -1278,16 +1284,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
         let mut dst = Row::new(num_table_fields);
         for (pos, field) in table_fields.get().iter().enumerate() {
           match src_map[pos] {
-            Some(i) if !src.is_null(i) => match field.data_type() {
-              Type::BOOL => dst.set_bool(pos, src.get_bool(i)),
-              Type::INT => dst.set_i32(pos, src.get_i32(i)),
-              Type::BIGINT => dst.set_i64(pos, src.get_i64(i)),
-              Type::FLOAT => dst.set_f32(pos, src.get_f32(i)),
-              Type::DOUBLE => dst.set_f64(pos, src.get_f64(i)),
-              Type::TEXT => dst.set_str(pos, src.get_str(i)),
-              Type::NULL => {},
-              Type::STRUCT(_) => unreachable!("InsertInto: STRUCT fields are not supported"),
-            },
+            Some(i) if !src.is_null(i) => copy_column(&src, i, &mut dst, pos, field.data_type()),
             _ if !field.nullable() => return Err(Error::SQLExecutionError(
               format!("NULL value in column '{}' violates NOT NULL constraint", field.name())
             )),
@@ -1327,15 +1324,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       for row_exprs in expressions.as_ref() {
         let mut row = Row::new(row_exprs.len());
         for (i, expr) in row_exprs.iter().enumerate() {
-          match expr_eval(expr, &empty_row)? {
-            ExprEvalResult::Null => row.set_null(i, true),
-            ExprEvalResult::Bool(v) => row.set_bool(i, v),
-            ExprEvalResult::Int(v) => row.set_i32(i, v),
-            ExprEvalResult::BigInt(v) => row.set_i64(i, v),
-            ExprEvalResult::Float(v) => row.set_f32(i, v),
-            ExprEvalResult::Double(v) => row.set_f64(i, v),
-            ExprEvalResult::Text(v) => row.set_str(i, &v),
-          }
+          set_value(&mut row, i, &expr_eval(expr, &empty_row)?);
         }
         rows.push(row);
       }

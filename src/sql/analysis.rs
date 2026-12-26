@@ -26,6 +26,31 @@ fn current_schema<'a>(session: &'a Session, schema_name: &'a Option<Rc<String>>)
   schema_name.as_ref().map_or(session.current_schema(), |x| x.as_str())
 }
 
+// Converts a catalog error into an analysis error, if the query refers to an unknown object.
+fn from_catalog_error(err: Error) -> Error {
+  match err {
+    Error::SchemaDoesNotExist(schema_name) => {
+      Error::SQLAnalysisError(format!("Schema {} does not exist", schema_name))
+    },
+    Error::RelationDoesNotExist(schema_name, table_name) => {
+      Error::SQLAnalysisError(format!("Table {}.{} does not exist", schema_name, table_name))
+    },
+    other => other,
+  }
+}
+
+// Returns the schema and the table that the query refers to, or an analysis error if one of them
+// does not exist. The current schema is used if the query does not have one.
+fn get_relation(
+  session: &Session,
+  txn: &TransactionRef,
+  schema_name: &Option<Rc<String>>,
+  table_name: &str,
+) -> Res<(catalog::SchemaInfo, catalog::RelationInfo)> {
+  catalog::get_relation(txn, current_schema(session, schema_name), table_name)
+    .map_err(from_catalog_error)
+}
+
 // Asserts if the schema contains only unique column names.
 // Recursive and works for structs.
 fn assert_unique_fields(fields: &Fields) -> Res<()> {
@@ -882,9 +907,7 @@ fn analysis_expand_unresolved(
     },
     LogicalPlan::UnresolvedShowTables(ref schema_name) => {
       if let Some(ref name) = schema_name {
-        if let Err(Error::SchemaDoesNotExist(s)) = catalog::get_schema(txn, name) {
-          return Err(Error::SQLAnalysisError(format!("Schema {} does not exist", s)));
-        }
+        catalog::get_schema(txn, name).map_err(from_catalog_error)?;
       }
       let schema_str = current_schema(session, schema_name);
       let scan = Rc::new(LogicalPlan::UnresolvedTableScan(
@@ -904,16 +927,7 @@ fn analysis_expand_unresolved(
     },
     LogicalPlan::UnresolvedDescribe(ref schema_name, ref table_name) => {
       let schema_str = current_schema(session, schema_name);
-      match catalog::get_relation(txn, schema_str, table_name) {
-        Ok(_) => {},
-        Err(Error::SchemaDoesNotExist(s)) => {
-          return Err(Error::SQLAnalysisError(format!("Schema {} does not exist", s)));
-        },
-        Err(Error::RelationDoesNotExist(s, t)) => {
-          return Err(Error::SQLAnalysisError(format!("Table {}.{} does not exist", s, t)));
-        },
-        Err(err) => return Err(err),
-      }
+      get_relation(session, txn, schema_name, table_name)?;
       let schema = Rc::new(schema_str.to_string());
       let scan = Rc::new(LogicalPlan::UnresolvedTableScan(
         info_schema,
@@ -982,9 +996,6 @@ fn analysis_resolve_nodes(
             )
           )
         },
-        Err(Error::SchemaDoesNotExist(schema_name)) => {
-          Err(Error::SQLAnalysisError(format!("Schema {} does not exist", schema_name)))
-        },
         Err(Error::RelationDoesNotExist(ref schema_name, ref table_name)) => {
           // Reject reserved internal pseudo-column names.
           let reserved = catalog::build_internal_fields(catalog::RelationType::TABLE);
@@ -1007,7 +1018,7 @@ fn analysis_resolve_nodes(
             )
           )
         },
-        Err(err) => Err(err),
+        Err(err) => Err(from_catalog_error(err)),
       }
     },
     LogicalPlan::UnresolvedDeleteFrom(ref child) => {
@@ -1015,31 +1026,12 @@ fn analysis_resolve_nodes(
       Ok(Some(LogicalPlan::DeleteFrom(child.clone())))
     },
     LogicalPlan::UnresolvedDropSchema(ref schema_name, cascade) => {
-      match catalog::get_schema(txn, schema_name) {
-        Ok(info) => {
-          Ok(Some(LogicalPlan::DropSchema(Rc::new(info), *cascade)))
-        },
-        Err(Error::SchemaDoesNotExist(schema_name)) => {
-          Err(Error::SQLAnalysisError(format!("Schema {} does not exist", schema_name)))
-        },
-        Err(err) => Err(err),
-      }
+      let info = catalog::get_schema(txn, schema_name).map_err(from_catalog_error)?;
+      Ok(Some(LogicalPlan::DropSchema(Rc::new(info), *cascade)))
     },
     LogicalPlan::UnresolvedDropTable(ref schema_name, ref table_name) => {
-      match catalog::get_relation(txn, current_schema(session, schema_name), table_name) {
-        Ok((schema_info, table_info)) => {
-          Ok(Some(LogicalPlan::DropTable(Rc::new(schema_info), Rc::new(table_info))))
-        },
-        Err(Error::SchemaDoesNotExist(schema_name)) => {
-          Err(Error::SQLAnalysisError(format!("Schema {} does not exist", schema_name)))
-        },
-        Err(Error::RelationDoesNotExist(schema_name, table_name)) => {
-          Err(Error::SQLAnalysisError(
-            format!("Table {}.{} does not exist", schema_name, table_name)
-          ))
-        },
-        Err(err) => Err(err),
-      }
+      let (schema_info, table_info) = get_relation(session, txn, schema_name, table_name)?;
+      Ok(Some(LogicalPlan::DropTable(Rc::new(schema_info), Rc::new(table_info))))
     },
     LogicalPlan::UnresolvedExplain(extended, ref snapshot, ref child) => {
       Ok(Some(LogicalPlan::Explain(*extended, snapshot.clone(), child.clone())))
@@ -1054,90 +1046,78 @@ fn analysis_resolve_nodes(
       Ok(Some(LogicalPlan::Filter(Rc::new(output), child.clone())))
     },
     LogicalPlan::UnresolvedInsertInto(ref schema_name, ref table_name, ref columns, ref query) => {
-      match catalog::get_relation(txn, current_schema(session, schema_name), table_name) {
-        Ok((schema_info, table_info)) => {
-          // Insert is always positional, not based on column names.
-          // We only check top-level fields.
-          let query_cols = query.output()?;
-          // Column positions are at most length of table fields.
-          let mut col_positions = Vec::with_capacity(table_info.relation_fields().len());
+      let (schema_info, table_info) = get_relation(session, txn, schema_name, table_name)?;
+      // Insert is always positional, not based on column names.
+      // We only check top-level fields.
+      let query_cols = query.output()?;
+      // Column positions are at most length of table fields.
+      let mut col_positions = Vec::with_capacity(table_info.relation_fields().len());
 
-          if !columns.is_empty() {
-            let mut set = HashSet::new();
+      if !columns.is_empty() {
+        let mut set = HashSet::new();
 
-            for col in columns.as_slice() {
-              if !set.insert(col) {
-                return Err(
-                  Error::SQLAnalysisError(
-                    format!("Duplicate column {} in INSERT", col)
-                  )
-                );
-              }
-            }
-
-            for col in columns.as_slice() {
-              if table_info.internal_fields().get_field(col).is_some() {
-                return Err(
-                  Error::SQLAnalysisError(
-                    format!("Column {} is reserved and cannot be used in INSERT", col)
-                  )
-                );
-              }
-              match table_info.relation_fields().get_field_pos(col) {
-                Some(pos) => col_positions.push(pos),
-                None => {
-                  return Err(
-                    Error::SQLAnalysisError(
-                      format!(
-                        "Column {} does not exist in the table {} schema",
-                        col,
-                        table_info.relation_name()
-                      )
-                    )
-                  );
-                },
-              }
-            }
-          } else {
-            for i in 0..table_info.relation_fields().len() {
-              col_positions.push(i);
-            }
-          }
-
-          // populate columns from the table.
-          if col_positions.len() != query_cols.len() {
+        for col in columns.as_slice() {
+          if !set.insert(col) {
             return Err(
               Error::SQLAnalysisError(
-                format!(
-                  "Input columns match for INSERT, expected {} columns, found {}",
-                  col_positions.len(),
-                  query_cols.len()
-                )
+                format!("Duplicate column {} in INSERT", col)
               )
             );
           }
+        }
 
-          Ok(
-            Some(
-              LogicalPlan::InsertInto(
-                Rc::new(schema_info),
-                Rc::new(table_info),
-                Rc::new(col_positions),
-                query.clone()
+        for col in columns.as_slice() {
+          if table_info.internal_fields().get_field(col).is_some() {
+            return Err(
+              Error::SQLAnalysisError(
+                format!("Column {} is reserved and cannot be used in INSERT", col)
               )
+            );
+          }
+          match table_info.relation_fields().get_field_pos(col) {
+            Some(pos) => col_positions.push(pos),
+            None => {
+              return Err(
+                Error::SQLAnalysisError(
+                  format!(
+                    "Column {} does not exist in the table {} schema",
+                    col,
+                    table_info.relation_name()
+                  )
+                )
+              );
+            },
+          }
+        }
+      } else {
+        for i in 0..table_info.relation_fields().len() {
+          col_positions.push(i);
+        }
+      }
+
+      // populate columns from the table.
+      if col_positions.len() != query_cols.len() {
+        return Err(
+          Error::SQLAnalysisError(
+            format!(
+              "Input columns match for INSERT, expected {} columns, found {}",
+              col_positions.len(),
+              query_cols.len()
             )
           )
-        },
-        Err(Error::SchemaDoesNotExist(schema_name)) => {
-          Err(Error::SQLAnalysisError(format!("Schema {} does not exist", schema_name)))
-        },
-        Err(Error::RelationDoesNotExist(schema_name, table_name)) => {
-          Err(Error::SQLAnalysisError(
-            format!("Table {}.{} does not exist", schema_name, table_name)
-          ))
-        },
-        Err(err) => Err(err),
+        );
       }
+
+      Ok(
+        Some(
+          LogicalPlan::InsertInto(
+            Rc::new(schema_info),
+            Rc::new(table_info),
+            Rc::new(col_positions),
+            query.clone()
+          )
+        )
+      )
     },
     LogicalPlan::UnresolvedSort(ref keys, ref child) => {
       // The arguments of an aggregate are columns of the input of the aggregate, which cannot be
@@ -1232,28 +1212,16 @@ fn analysis_resolve_nodes(
       Ok(Some(LogicalPlan::Subquery(resolved_alias, child.clone())))
     },
     LogicalPlan::UnresolvedTableScan(ref schema_name, ref table_name, ref alias) => {
-      match catalog::get_relation(txn, current_schema(session, schema_name), table_name) {
-        Ok((schema_info, table_info)) => {
-          Ok(
-            Some(
-              LogicalPlan::TableScan(
-                Rc::new(schema_info),
-                Rc::new(table_info),
-                alias.clone()
-              )
-            )
+      let (schema_info, table_info) = get_relation(session, txn, schema_name, table_name)?;
+      Ok(
+        Some(
+          LogicalPlan::TableScan(
+            Rc::new(schema_info),
+            Rc::new(table_info),
+            alias.clone()
           )
-        },
-        Err(Error::SchemaDoesNotExist(schema_name)) => {
-          Err(Error::SQLAnalysisError(format!("Schema {} does not exist", schema_name)))
-        },
-        Err(Error::RelationDoesNotExist(schema_name, table_name)) => {
-          Err(Error::SQLAnalysisError(
-            format!("Table {}.{} does not exist", schema_name, table_name)
-          ))
-        },
-        Err(err) => Err(err),
-      }
+        )
+      )
     },
     _ => Ok(None),
   }
