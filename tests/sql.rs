@@ -3106,3 +3106,27 @@ fn test_and_or_short_circuit() {
   let sql = "SELECT a FROM u WHERE a / b > 1 AND b <> 0 ORDER BY a";
   query_err(&mut db, sql, "Division by zero");
 }
+
+#[test]
+fn test_float_overflow_is_an_error() {
+  let mut db = setup();
+  query_txn_commit(&mut db, &[
+    "CREATE TABLE u (d DOUBLE, f FLOAT)",
+    "INSERT INTO u VALUES (1e308, CAST(3e38 AS FLOAT)), (1e308, CAST(3e38 AS FLOAT))",
+  ]);
+
+  // The aggregate and the sort read all of the rows, so execute returns the error.
+  query_err(&mut db, "SELECT sum(d) FROM u", "Double (1e308 + 1e308) out of range");
+  query_err(&mut db, "SELECT avg(d) FROM u", "Double (1e308 + 1e308) out of range");
+  query_err(&mut db, "SELECT sum(f) FROM u", "Float (3e38 + 3e38) out of range");
+  query_err(&mut db, "SELECT d FROM u ORDER BY d * 10", "Double (1e308 * 1e1) out of range");
+
+  // The average of FLOAT values is computed in DOUBLE.
+  let rows = query(&mut db, "SELECT avg(f) FROM u");
+  assert_rows(&rows, &[&[Val::Double(3e38f32 as f64)]]);
+
+  // Explicit infinity is a value.
+  query_txn_commit(&mut db, &["INSERT INTO u VALUES (CAST('inf' AS DOUBLE), NULL)"]);
+  let rows = query(&mut db, "SELECT sum(d) FROM u WHERE d > 1.7e308");
+  assert_rows(&rows, &[&[Val::Double(f64::INFINITY)]]);
+}

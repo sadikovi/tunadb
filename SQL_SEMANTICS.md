@@ -153,15 +153,15 @@ NULL   → any type  (result is NULL with the target type)
 
 ```
 BIGINT → INT       fails if value is outside i32 range
-DOUBLE → FLOAT     may lose precision (always succeeds, no runtime error)
+DOUBLE → FLOAT     may lose precision; fails if a finite value is outside f32 range
 DOUBLE → BIGINT    truncates toward zero; fails if outside i64 range
 DOUBLE → INT       truncates toward zero; fails if outside i32 range
 FLOAT  → BIGINT    truncates toward zero; fails if outside i64 range
 FLOAT  → INT       truncates toward zero; fails if outside i32 range
 TEXT   → INT       fails if not a valid integer string
 TEXT   → BIGINT    fails if not a valid integer string
-TEXT   → FLOAT     fails if not a valid float string
-TEXT   → DOUBLE    fails if not a valid float string
+TEXT   → FLOAT     fails if not a valid float string or if a number is outside f32 range
+TEXT   → DOUBLE    fails if not a valid float string or if a number is outside f64 range
 TEXT   → BOOL      accepts 'true'/'false' case-insensitively; fails otherwise
 ```
 
@@ -259,17 +259,21 @@ Operands must be numeric (`INT`, `BIGINT`, `FLOAT`, `DOUBLE`) or `NULL`. Mixed n
 
 Follows Sections 3.1–3.3.
 
-### 8.4 Integer overflow
+### 8.4 Overflow
 
-Integer overflow is a **runtime error**. There is no silent wrapping.
+Overflow is a **runtime error** for all numeric types. Integers do not wrap silently, and floating point operations do not return infinity when the operands are finite: `1e308 * 10` is an error.
+
+Infinity is a value only if it is explicitly cast from a string (`CAST('inf' AS DOUBLE)`, `CAST('-Infinity' AS FLOAT)`). Arithmetic with an infinite operand follows IEEE 754 and is not an overflow: `inf + 1` is `inf`.
+
+Floating point underflow is not an error. A result that is too small becomes `0`: `1e-300 * 1e-300` is `0`.
 
 ### 8.5 Division by zero
 
-Division by zero is a **runtime error** for both integer and float operands. IEEE 754 Inf and NaN are not produced by division — see Section 8.6 for how NaN from other sources is handled.
+Division by zero is a **runtime error** for both integer and float operands. Division of finite operands never returns infinity or NaN, see Section 8.4 for the overflow and Section 8.6 for NaN.
 
 ### 8.6 NaN
 
-NaN can arise only if explicitly cast from a string (`CAST('NaN' AS FLOAT)`, `CAST('NaN' AS DOUBLE)`). Arithmetic with a NaN operand propagates NaN. NULL propagation (Section 2.2) takes precedence: if either operand is NULL the result is NULL regardless of NaN.
+NaN can arise only if explicitly cast from a string (`CAST('NaN' AS FLOAT)`, `CAST('NaN' AS DOUBLE)`), or from an operation on infinity that has no defined result (`inf - inf`, `inf * 0`, `inf / inf`). Arithmetic with a NaN operand propagates NaN. NULL propagation (Section 2.2) takes precedence: if either operand is NULL the result is NULL regardless of NaN.
 
 NaN is ordered **greater than all non-NaN values**. This matches PostgreSQL sort semantics and deviates from IEEE 754 in order to give NaN a stable, consistent position in sort order and index structures.
 
@@ -513,8 +517,8 @@ All aggregate functions ignore NULL argument values.
 | `MAX(e)` | numeric, `TEXT`, `BOOL` | the type of `e` | The largest non-NULL value. |
 
 - `COUNT` is never NULL. All other aggregates return NULL if the group has no non-NULL values.
-- Integer `SUM` overflow is a runtime error, as for `+` (Section 8.4): the sum is a `BIGINT`, so a sum of `INT` values overflows only after 2^32 maximal values. `FLOAT` and `DOUBLE` sums are computed in the type of the argument and do not fail on overflow, as for `+`.
-- `AVG` is computed in `DOUBLE`: the values are converted to `DOUBLE` and added, so `AVG` of `BIGINT` values larger than 2^53 is not exact.
+- `SUM` overflow is a runtime error, as for `+` (Section 8.4). The sum of `INT` values is a `BIGINT`, so it overflows only after 2^32 maximal values. `FLOAT` and `DOUBLE` sums are computed in the type of the argument. Values are added one by one, so it is an error if any intermediate sum overflows, even if the total would fit.
+- `AVG` is computed in `DOUBLE`: the values are converted to `DOUBLE` and added, so `AVG` of `BIGINT` values larger than 2^53 is not exact. It is an error if the sum overflows.
 - `MIN` and `MAX` order values as `ORDER BY` does (Section 16.2): `FALSE < TRUE`, text by UTF-8 bytes, and NaN greater than every other number, so `MAX` of a group that contains a NaN is NaN.
 - A `NULL` literal argument has type `NULL`: `COUNT` of it is 0, and the other functions return NULL, with the type `NULL` for `SUM`, `MIN` and `MAX`.
 - `SUM` and `AVG` of a non-numeric argument, and `MIN` and `MAX` of a type that cannot be ordered, are analysis errors.
@@ -598,6 +602,8 @@ tunadb follows PostgreSQL semantics with the following intentional differences:
 | `\|\|` operand types | Both must be `TEXT`; explicit cast required | Auto-casts any type to text | Simplicity; may be relaxed later |
 | NaN in comparisons | `NaN = NaN → TRUE`, NaN sorts greatest | Same | Intentional alignment with PostgreSQL (deviation from IEEE 754) |
 | Float division by zero | Runtime error | Runtime error | Intentional alignment with PostgreSQL (deviation from IEEE 754) |
+| Float overflow | Runtime error | Runtime error | Intentional alignment with PostgreSQL (deviation from IEEE 754) |
+| Float underflow | `0` | Runtime error | The lost value is negligible; follows IEEE 754 |
 | `SUM` of `BIGINT` | `BIGINT`, overflow is a runtime error | `NUMERIC` | There is no arbitrary precision type |
 | `AVG` of integers | `DOUBLE` | `NUMERIC` | There is no arbitrary precision type |
 | `GROUP BY` select alias | Not allowed | Allowed when it names no input column | Simplicity; may be relaxed later |

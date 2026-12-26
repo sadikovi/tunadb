@@ -1,9 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::convert::TryFrom;
+use std::fmt::LowerExp;
 use std::iter::FusedIterator;
 use std::mem::size_of;
 use std::rc::Rc;
+use std::str::FromStr;
 use crate::common::error::{Error, Res};
 use crate::sql::catalog::{
   self,
@@ -80,6 +82,33 @@ fn truncate_to_i64(value: f64) -> Option<i64> {
   }
 }
 
+// Returns the `result` of a floating point operation, or an error if it overflowed (§8.4).
+// The result is infinite only if one of the operands is.
+fn check_overflow<T>(tpe: &str, left: T, op: &str, right: T, result: T) -> Res<T>
+  where T: Copy + LowerExp + Into<f64>
+{
+  if result.into().is_infinite() && left.into().is_finite() && right.into().is_finite() {
+    return Err(
+      Error::SQLExecutionError(
+        format!("{} ({:e} {} {:e}) out of range", tpe, left, op, right)
+      )
+    );
+  }
+  Ok(result)
+}
+
+// Parses the text as FLOAT or DOUBLE, `tpe` is used in the error message (§4.2).
+fn parse_float<T>(text: &str, tpe: &Type) -> Res<T> where T: Copy + FromStr + Into<f64> {
+  match text.parse::<T>() {
+    // A number that is too large is parsed as infinity. The names of infinity have no digits.
+    Ok(value) if value.into().is_infinite() && text.bytes().any(|c| c.is_ascii_digit()) => {
+      Err(Error::SQLExecutionError(format!("Cast \"{}\" as {} out of range", text, tpe)))
+    },
+    Ok(value) => Ok(value),
+    Err(_) => Err(Error::SQLExecutionError(format!("Cast \"{}\" as {} invalid", text, tpe))),
+  }
+}
+
 // Reads the column at position `idx` of `row` as the given type.
 fn read_column(row: &Row, idx: usize, tpe: &Type) -> Res<ExprEvalResult> {
   if row.is_null(idx) {
@@ -124,8 +153,12 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
             None => Err(Error::SQLExecutionError(format!("BigInt ({} + {}) out of range", l, r)))
           }
         },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => Ok(ExprEvalResult::Float(l + r)),
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => Ok(ExprEvalResult::Double(l + r)),
+        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
+          check_overflow("Float", l, "+", r, l + r).map(ExprEvalResult::Float)
+        },
+        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
+          check_overflow("Double", l, "+", r, l + r).map(ExprEvalResult::Double)
+        },
         (l, r) => unreachable!("Add: unexpected type combination {:?} + {:?}", l, r),
       }
     },
@@ -215,7 +248,14 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
             Some(value) => Ok(ExprEvalResult::BigInt(value)),
             None => Err(Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", v))),
           },
-          Type::FLOAT => Ok(ExprEvalResult::Float(v as f32)),
+          // Narrowing: fails if a finite value becomes infinite (§4.2).
+          Type::FLOAT => {
+            let value = v as f32;
+            if value.is_infinite() && v.is_finite() {
+              return Err(Error::SQLExecutionError(format!("Cast {:e} as FLOAT out of range", v)));
+            }
+            Ok(ExprEvalResult::Float(value))
+          },
           Type::DOUBLE => Ok(ExprEvalResult::Double(v)),
           Type::TEXT => Ok(ExprEvalResult::Text(v.to_string())),
           t => unreachable!("Cast: unexpected type combination Double({}) as {:?}", v, t),
@@ -228,12 +268,8 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
           Type::BIGINT => v.parse::<i64>()
             .map(ExprEvalResult::BigInt)
             .map_err(|_| Error::SQLExecutionError(format!("Cast \"{}\" as {} invalid", v, tpe))),
-          Type::FLOAT => v.parse::<f32>()
-            .map(ExprEvalResult::Float)
-            .map_err(|_| Error::SQLExecutionError(format!("Cast \"{}\" as {} invalid", v, tpe))),
-          Type::DOUBLE => v.parse::<f64>()
-            .map(ExprEvalResult::Double)
-            .map_err(|_| Error::SQLExecutionError(format!("Cast \"{}\" as {} invalid", v, tpe))),
+          Type::FLOAT => parse_float::<f32>(&v, tpe).map(ExprEvalResult::Float),
+          Type::DOUBLE => parse_float::<f64>(&v, tpe).map(ExprEvalResult::Double),
           // Accepted case-insensitively per §4.2; anything else is a runtime error.
           Type::BOOL => match v.to_ascii_lowercase().as_str() {
             "true"  => Ok(ExprEvalResult::Bool(true)),
@@ -264,8 +300,7 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
     Expression::InputRef(ref index, _, ref tpe, _) => read_column(row, *index, tpe),
     // Integer division truncates toward zero (§3.3). Division by zero and
     // MIN / -1 (which would overflow) are both runtime errors (§8.5).
-    // Float / double division by zero is also a runtime error (§8.5) — IEEE 754
-    // Inf is not produced.
+    // Float / double division by zero is also a runtime error (§8.5).
     Expression::Divide(ref left, ref right) => {
       let lvalue = expr_eval(left, row)?;
       let rvalue = expr_eval(right, row)?;
@@ -287,11 +322,11 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
         },
         (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
           if r == 0.0 { return Err(Error::SQLExecutionError("Division by zero".to_string())); }
-          Ok(ExprEvalResult::Float(l / r))
+          check_overflow("Float", l, "/", r, l / r).map(ExprEvalResult::Float)
         },
         (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
           if r == 0.0 { return Err(Error::SQLExecutionError("Division by zero".to_string())); }
-          Ok(ExprEvalResult::Double(l / r))
+          check_overflow("Double", l, "/", r, l / r).map(ExprEvalResult::Double)
         },
         (l, r) => unreachable!("Divide: unexpected type combination {:?} / {:?}", l, r),
       }
@@ -353,8 +388,12 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
             None => Err(Error::SQLExecutionError(format!("BigInt ({} * {}) out of range", l, r))),
           }
         },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => Ok(ExprEvalResult::Float(l * r)),
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => Ok(ExprEvalResult::Double(l * r)),
+        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
+          check_overflow("Float", l, "*", r, l * r).map(ExprEvalResult::Float)
+        },
+        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
+          check_overflow("Double", l, "*", r, l * r).map(ExprEvalResult::Double)
+        },
         (l, r) => unreachable!("Multiply: unexpected type combination {:?} * {:?}", l, r),
       }
     },
@@ -404,8 +443,12 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
             None => Err(Error::SQLExecutionError(format!("BigInt ({} - {}) out of range", l, r))),
           }
         },
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => Ok(ExprEvalResult::Float(l - r)),
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => Ok(ExprEvalResult::Double(l - r)),
+        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
+          check_overflow("Float", l, "-", r, l - r).map(ExprEvalResult::Float)
+        },
+        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
+          check_overflow("Double", l, "-", r, l - r).map(ExprEvalResult::Double)
+        },
         (l, r) => unreachable!("Subtract: unexpected type combination {:?} - {:?}", l, r),
       }
     },
@@ -843,11 +886,11 @@ impl Accumulator {
         *seen = true;
       },
       (Accumulator::SumFloat { sum, seen }, ExprEvalResult::Float(v)) => {
-        *sum += *v;
+        *sum = check_overflow("Float", *sum, "+", *v, *sum + *v)?;
         *seen = true;
       },
       (Accumulator::SumDouble { sum, seen }, ExprEvalResult::Double(v)) => {
-        *sum += *v;
+        *sum = check_overflow("Double", *sum, "+", *v, *sum + *v)?;
         *seen = true;
       },
       (Accumulator::Avg { sum, count }, ExprEvalResult::Int(v)) => {
@@ -863,7 +906,7 @@ impl Accumulator {
         *count += 1;
       },
       (Accumulator::Avg { sum, count }, ExprEvalResult::Double(v)) => {
-        *sum += *v;
+        *sum = check_overflow("Double", *sum, "+", *v, *sum + *v)?;
         *count += 1;
       },
       (Accumulator::Extreme { is_max, value: current }, new) => {
@@ -1809,6 +1852,56 @@ mod tests {
       let err = eval_err(cast(double(value), Type::BIGINT));
       assert_eq!(err, Error::SQLExecutionError(format!("Cast {} as BIGINT out of range", value)));
     }
+  }
+
+  #[test]
+  fn test_float_arithmetic_overflow() {
+    let (fmax, dmax) = (|| float(f32::MAX), || double(f64::MAX));
+    for (expr, expected) in [
+      (add(fmax(), fmax()), "Float (3.4028235e38 + 3.4028235e38) out of range"),
+      (subtract(float(f32::MIN), fmax()), "Float (-3.4028235e38 - 3.4028235e38) out of range"),
+      (multiply(fmax(), float(2.0)), "Float (3.4028235e38 * 2e0) out of range"),
+      (divide(fmax(), float(0.5)), "Float (3.4028235e38 / 5e-1) out of range"),
+      (add(double(1e308), double(1e308)), "Double (1e308 + 1e308) out of range"),
+      (subtract(double(-1e308), double(1e308)), "Double (-1e308 - 1e308) out of range"),
+      (multiply(dmax(), double(-2.0)), "Double (1.7976931348623157e308 * -2e0) out of range"),
+      (divide(double(1e308), double(0.1)), "Double (1e308 / 1e-1) out of range"),
+    ] {
+      assert_eq!(eval_err(expr), Error::SQLExecutionError(expected.to_string()));
+    }
+
+    // The largest values are not an overflow, and an infinite operand is not either.
+    assert_eq!(eval(add(dmax(), double(0.0))), ExprEvalResult::Double(f64::MAX));
+    let inf = || double(f64::INFINITY);
+    assert_eq!(eval(add(inf(), double(1.0))), ExprEvalResult::Double(f64::INFINITY));
+    assert_eq!(eval(multiply(inf(), double(-2.0))), ExprEvalResult::Double(f64::NEG_INFINITY));
+    assert_eq!(eval(divide(double(1.0), inf())), ExprEvalResult::Double(0.0));
+    assert!(matches!(eval(subtract(inf(), inf())), ExprEvalResult::Double(v) if v.is_nan()));
+  }
+
+  #[test]
+  fn test_cast_float_overflow() {
+    for (expr, expected) in [
+      (cast(double(1e300), Type::FLOAT), "Cast 1e300 as FLOAT out of range"),
+      (cast(double(-1e39), Type::FLOAT), "Cast -1e39 as FLOAT out of range"),
+      (cast(string("1e39"), Type::FLOAT), "Cast \"1e39\" as FLOAT out of range"),
+      (cast(string("1e999"), Type::DOUBLE), "Cast \"1e999\" as DOUBLE out of range"),
+      (cast(string("-1e999"), Type::DOUBLE), "Cast \"-1e999\" as DOUBLE out of range"),
+      (cast(string("1e"), Type::DOUBLE), "Cast \"1e\" as DOUBLE invalid"),
+    ] {
+      assert_eq!(eval_err(expr), Error::SQLExecutionError(expected.to_string()));
+    }
+
+    // Explicit infinity is a value.
+    for text in ["inf", "Infinity", "+inf"] {
+      assert_eq!(eval(cast(string(text), Type::DOUBLE)), ExprEvalResult::Double(f64::INFINITY));
+      assert_eq!(eval(cast(string(text), Type::FLOAT)), ExprEvalResult::Float(f32::INFINITY));
+    }
+    assert_eq!(
+      eval(cast(double(f64::NEG_INFINITY), Type::FLOAT)),
+      ExprEvalResult::Float(f32::NEG_INFINITY)
+    );
+    assert_eq!(eval(cast(double(f32::MAX as f64), Type::FLOAT)), ExprEvalResult::Float(f32::MAX));
   }
 
   #[test]
