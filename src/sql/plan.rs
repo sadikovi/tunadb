@@ -617,7 +617,10 @@ impl TreeNode<Expression> for Expression {
         };
         Expression::CaseWhen(Rc::new(new_pairs), new_else)
       },
-      Expression::Cast(ref expr, ref tpe) => Expression::Cast(expr.clone(), tpe.clone()),
+      Expression::Cast(_, ref tpe) => {
+        let child = get_unary!("Cast", children);
+        Expression::Cast(Rc::new(child), tpe.clone())
+      },
       Expression::Concat(_, _) => {
         let (left, right) = get_binary!("Concat", children);
         Expression::Concat(Rc::new(left), Rc::new(right))
@@ -2547,4 +2550,12 @@ pub mod tests {
     assert_eq!(copy, function("g", vec![int(3), int(4), int(5)]));
     assert!(trees::TreeNode::children(&function("f", vec![])).is_empty());
   }
+
+  #[test]
+  fn test_plan_cast_copy_uses_new_child() {
+    // The analyser rewrites children and passes them to copy, they must not be discarded.
+    let expr = cast(int(1), Type::BIGINT);
+    assert_eq!(TreeNode::copy(&expr, vec![int(2)]), cast(int(2), Type::BIGINT));
+  }
 }
+

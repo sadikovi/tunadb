@@ -1625,3 +1625,19 @@ fn test_function_call_not_supported_yet() {
   query_err(&mut db, "SELECT max(a) FROM t WHERE a > 1", "Function max is not supported yet");
   query_err(&mut db, "SELECT count(* FROM t", "Expected ')' to close the function call");
 }
+
+//=======================
+// CAST over columns
+//=======================
+
+#[test]
+fn test_cast_of_column() {
+  let mut db = setup_ab();
+  let rows = query(&mut db, "SELECT CAST(a AS BIGINT), CAST(b AS DOUBLE) FROM t WHERE a = 2");
+  assert_rows(&rows, &[&[Val::BigInt(2), Val::Double(20.0)]]);
+  let rows = query(&mut db, "SELECT CAST(a AS BIGINT) + 1 FROM t ORDER BY a LIMIT 1");
+  assert_rows(&rows, &[&[Val::BigInt(2)]]);
+  let rows = query(&mut db, "SELECT a FROM t WHERE CAST(b AS BIGINT) = 30");
+  assert_rows(&rows, &[&[Val::Int(3)]]);
+}
+
