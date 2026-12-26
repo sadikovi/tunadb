@@ -141,7 +141,8 @@ impl PageCache {
         self.lru.remove(id);
       },
       Some(PageInfo::VirtualDisk(_, pid, _)) => {
-        self.mngr.mark_as_free(pid);
+        // The page was written when it was evicted, it is not needed for rollback.
+        self.mngr.recycle(pid);
         self.lru.remove(id);
       },
       Some(PageInfo::Physical(off, _)) => {
@@ -323,7 +324,7 @@ impl BlockManager for PageCache {
         // Update the offset map to point to a new offset.
         self.offset_map.insert(id, PageInfo::VirtualMem(id, off, pg_type));
         // We don't need this page anymore - it is a temporary page.
-        self.mngr.mark_as_free(pid);
+        self.mngr.recycle(pid);
         // Update LRU entry.
         self.lru.update(id);
       },
@@ -561,12 +562,11 @@ impl NoPageCache {
 
   // Frees the page, there must be no readers that can access it.
   fn free_now(&mut self, pid: u32) {
-    self.mngr.mark_as_free(pid);
-    // We have written this page so we don't need to restore it on rollback.
-    if self.write_set.contains(&pid) {
-      self.free_set.remove(&pid);
-      self.write_set.remove(&pid);
+    if self.write_set.remove(&pid) {
+      // We have written this page so we don't need to restore it on rollback.
+      self.mngr.recycle(pid);
     } else {
+      self.mngr.mark_as_free(pid);
       self.free_set.insert(pid);
     }
   }
@@ -804,9 +804,8 @@ mod tests {
 
     cache.get_mngr_mut().sync();
 
-    assert_eq!(root, 475);
-    assert_eq!(cache.get_mngr().num_pages(), root as usize + 1);
-    assert_eq!(cache.get_mngr().num_free_pages(), 130);
+    let num_pages = cache.get_mngr().num_pages();
+    let num_free_pages = cache.get_mngr().num_free_pages();
 
     // 2. Insert + delete values into the page and roll back.
     let mut root2 = root;
@@ -818,14 +817,16 @@ mod tests {
     }
 
     // Check that we have more pages written to storage now before rollback.
-    assert!(cache.get_mngr().num_free_pages() < 130);
+    assert!(cache.get_mngr().num_pages() > num_pages);
 
     cache.rollback();
     cache.get_mngr_mut().sync();
 
-    assert_eq!(root, 475);
-    assert_eq!(cache.get_mngr().num_pages(), root as usize + 1);
-    assert_eq!(cache.get_mngr().num_free_pages(), 130);
+    assert_eq!(cache.get_mngr().num_pages(), num_pages);
+    assert_eq!(cache.get_mngr().num_free_pages(), num_free_pages);
+    for i in 0..50 {
+      assert_eq!(btree::get(root, &[i; 1024], &mut cache), Some(vec![i]));
+    }
   }
 
   // Copy of the test_cache_rollback for NoPageCache.
@@ -846,9 +847,8 @@ mod tests {
 
     cache.get_mngr_mut().sync();
 
-    assert_eq!(root, 477);
-    assert_eq!(cache.get_mngr().num_pages(), root as usize + 1);
-    assert_eq!(cache.get_mngr().num_free_pages(), 132);
+    let num_pages = cache.get_mngr().num_pages();
+    let num_free_pages = cache.get_mngr().num_free_pages();
 
     // 2. Insert + delete values into the page and roll back.
     let mut root2 = root;
@@ -860,14 +860,48 @@ mod tests {
     }
 
     // Check that we have more pages written to storage now before rollback.
-    assert!(cache.get_mngr().num_free_pages() < 130);
+    assert!(cache.get_mngr().num_pages() > num_pages);
 
     cache.rollback();
     cache.get_mngr_mut().sync();
 
-    assert_eq!(root, 477);
-    assert_eq!(cache.get_mngr().num_pages(), root as usize + 1);
-    assert_eq!(cache.get_mngr().num_free_pages(), 132);
+    assert_eq!(cache.get_mngr().num_pages(), num_pages);
+    assert_eq!(cache.get_mngr().num_free_pages(), num_free_pages);
+    for i in 0..50 {
+      assert_eq!(btree::get(root, &[i; 1024], &mut cache), Some(vec![i]));
+    }
+  }
+
+  #[test]
+  fn test_cache_reuses_pages_before_commit() {
+    // The page cache is small, so most of the pages are evicted to the storage.
+    let caches: Vec<Box<dyn BlockManager>> = vec![
+      Box::new(PageCache::new(20 * 256, get_mngr(256))),
+      Box::new(NoPageCache::new(get_mngr(256))),
+    ];
+    for mut cache in caches {
+      let mut root = INVALID_PAGE_ID;
+      let mut num_pages = 0;
+      // Every round updates all of the keys, the order is not sequential.
+      for round in 0..20u32 {
+        for i in 0..1000u32 {
+          let key = (i * 377 % 1000).to_be_bytes();
+          root = btree::put(root, &key, &round.to_be_bytes(), &mut *cache);
+        }
+        if round == 0 {
+          num_pages = cache.get_mngr().num_pages();
+        }
+      }
+      // Without the reuse, the storage grows by thousands of pages in every round.
+      assert!(
+        cache.get_mngr().num_pages() <= num_pages * 2,
+        "{} pages after the first round, {} at the end", num_pages, cache.get_mngr().num_pages()
+      );
+      for i in 0..1000u32 {
+        let value = btree::get(root, &i.to_be_bytes(), &mut *cache);
+        assert_eq!(value, Some(19u32.to_be_bytes().to_vec()));
+      }
+    }
   }
 
   #[test]

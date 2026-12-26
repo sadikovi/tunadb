@@ -1240,4 +1240,38 @@ mod tests {
       });
     }
   }
+
+  #[test]
+  fn test_txn_rollback_and_list_while_pages_are_reused() {
+    for cache in get_read_test_block_mngrs() {
+      with_txn(cache.clone(), |txn| {
+        read_test_put(&mut create_set(&txn, b"table").unwrap(), 0..500);
+        txn.borrow_mut().commit();
+      });
+      with_txn(cache.clone(), |txn| {
+        let mut set = get_set(&txn, b"table").unwrap();
+        // The pages of this update are read by the second iterator, and can be reused after that.
+        let mut committed = set.list(None, None);
+        read_test_put(&mut set, 500..600);
+        let mut updated = set.list(None, None);
+        for _ in 0..5 {
+          for i in 0..600u32 {
+            set.put(&i.to_be_bytes(), b"temporary");
+          }
+        }
+        assert_read_test_iter(&mut committed, 0..500);
+        assert_read_test_iter(&mut updated, 0..600);
+        drop(committed);
+        drop(updated);
+        for i in 0..600u32 {
+          set.del(&i.to_be_bytes());
+        }
+        txn.borrow_mut().rollback();
+      });
+      with_txn(cache.clone(), |txn| {
+        let mut set = get_set(&txn, b"table").unwrap();
+        assert_read_test_iter(&mut set.list(None, None), 0..500);
+      });
+    }
+  }
 }

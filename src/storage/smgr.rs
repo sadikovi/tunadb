@@ -487,6 +487,14 @@ impl StorageManager {
     self.free_set.insert(page_id);
   }
 
+  // Frees the page and makes it available for reuse immediately, without waiting for sync.
+  // Only pages that were written after the last sync can be recycled. The other pages may need to
+  // be restored on rollback, use `mark_as_free()` for them.
+  pub fn recycle(&mut self, page_id: u32) {
+    self.mark_as_free(page_id);
+    self.free_list.push(page_id);
+  }
+
   // Marks the page as available if it was freed, the exact opposite of `mark_as_free()`.
   // This is used to roll back changes and restore freed pages.
   pub fn restore_from_free(&mut self, page_id: u32) {
@@ -1258,6 +1266,30 @@ pub mod tests {
   fn test_storage_manager_free_out_of_bound() {
     let mut mngr = storage_mem(32);
     mngr.mark_as_free(100);
+  }
+
+  #[test]
+  fn test_storage_manager_recycle() {
+    let mut mngr = storage_mem(32);
+    let buf = vec![5u8; mngr.page_size as usize];
+    for i in 0..5 {
+      assert_eq!(mngr.write_next(&buf[..]), i);
+    }
+
+    // Page 1 is available only after sync, page 3 is available immediately.
+    mngr.mark_as_free(1);
+    mngr.recycle(3);
+    assert_eq!(mngr.num_free_pages(), 1);
+    assert!(!mngr.is_accessible(3));
+
+    assert_eq!(mngr.write_next(&buf[..]), 3);
+    assert!(mngr.is_accessible(3));
+    assert_eq!(mngr.write_next(&buf[..]), 5);
+
+    // A recycled page that has not been used again is in the free list once.
+    mngr.recycle(3);
+    mngr.sync();
+    assert_eq!(mngr.free_list, vec![3, 1]);
   }
 
   #[test]
