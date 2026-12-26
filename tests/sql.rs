@@ -1613,16 +1613,21 @@ fn test_star_with_unknown_qualifier_is_an_error() {
   assert_rows(&rows, &[&[Val::Int(1)]]);
 }
 
-//===============================
-// Function calls (parsed only)
-//===============================
+//==================================================
+// Aggregate functions (resolved, not executed yet)
+//==================================================
 
 #[test]
-fn test_function_call_not_supported_yet() {
+fn test_aggregate_function_not_executable_yet() {
   let mut db = setup();
-  query(&mut db, "CREATE TABLE t (a INT)");
-  query_err(&mut db, "SELECT count(*) FROM t", "Function count is not supported yet");
-  query_err(&mut db, "SELECT max(a) FROM t WHERE a > 1", "Function max is not supported yet");
+  query(&mut db, "CREATE TABLE t (a INT, c TEXT)");
+  // Resolution works, planning stops it until the aggregate operator exists.
+  query_err(&mut db, "SELECT count(*) FROM t", "Aggregate functions are not supported yet");
+  query_err(&mut db, "SELECT max(a) + 1 FROM t", "Aggregate functions are not supported yet");
+  // Errors found by analysis come first.
+  query_err(&mut db, "SELECT sum(c) FROM t", "sum does not support an argument of type TEXT");
+  query_err(&mut db, "SELECT foo(a) FROM t", "Unknown function foo");
+  query_err(&mut db, "SELECT count(a) FROM t WHERE count(*) > 1", "not allowed in WHERE");
   query_err(&mut db, "SELECT count(* FROM t", "Expected ')' to close the function call");
 }
 

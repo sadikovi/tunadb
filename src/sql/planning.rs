@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use crate::common::error::Res;
+use crate::common::error::{Error, Res};
 use crate::sql::plan::{LogicalPlan, PhysicalPlan};
 use crate::sql::types::Fields;
 // Converts a resolved LogicalPlan into a (Fields, PhysicalPlan) pair.
@@ -55,6 +55,12 @@ fn plan_node(logical: &LogicalPlan) -> Res<PhysicalPlan> {
       Ok(PhysicalPlan::LocalRelation(expressions.clone()))
     },
     LogicalPlan::Project(ref expressions, ref child) => {
+      // TODO: plan an aggregate operator with a single group instead.
+      if expressions.iter().any(|expr| expr.contains_aggregate()) {
+        return Err(
+          Error::SQLAnalysisError("Aggregate functions are not supported yet".to_string())
+        );
+      }
       Ok(PhysicalPlan::Project(expressions.clone(), Rc::new(plan_node(child)?)))
     },
     LogicalPlan::Sort(ref keys, ref child) => {

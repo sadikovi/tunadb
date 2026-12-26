@@ -320,6 +320,9 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
         (l, r) => unreachable!("GreaterThanEquals: unexpected type combination {:?} >= {:?}", l, r),
       }
     },
+    Expression::AggregateFunction(kind, _) => {
+      unreachable!("AggregateFunction: {} is evaluated by the aggregate operator", kind.name())
+    },
     Expression::Function(name, _) => {
       unreachable!("Function: unresolved function {}", name)
     },

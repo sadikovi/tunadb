@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crate::common::error::{Error, Res};
 use crate::sql::catalog;
 use crate::sql::plan::{
+  AggregateKind,
   DEFAULT_SUBQUERY_NAME,
   Expression,
   ExpressionContext,
@@ -259,14 +260,8 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
               )
             }
           },
-          // Functions are resolved together with their arguments, which are resolved first.
-          Expression::Function(ref name, _) => {
-            Err(
-              Error::SQLAnalysisExpressionError(
-                format!("Function {} is not supported yet", name)
-              )
-            )
-          },
+          // Function arguments are resolved before the function itself.
+          Expression::Function(ref name, ref args) => resolve_function(name, args).map(Some),
           _ => Ok(None),
         }
       },
@@ -331,6 +326,14 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
           Expression::GreaterThanEquals(ref left, ref right) => {
             resolve_types_for_binary_comparison(left, right, Expression::GreaterThanEquals)
           }
+          Expression::AggregateFunction(ref kind, ref arg) => {
+            // Reports an argument type that the function does not accept.
+            match arg {
+              Some(arg) => kind.result_type(Some(&arg.data_type()?))?,
+              None => kind.result_type(None)?,
+            };
+            Ok(None)
+          },
           Expression::Function(_, _) => {
             // Should never happen, all functions must be resolved before this step runs.
             Err(Error::SQLAnalysisExpressionError(format!("Function is unresolved")))
@@ -433,6 +436,55 @@ fn is_internal_column_ref(expr: &Expression) -> bool {
     Expression::ColumnRef(_, ref table_info, _, ref idx) => table_info.field_at(*idx).internal(),
     _ => false,
   }
+}
+
+// Resolves a function call whose arguments are already resolved. All functions are aggregates for
+// now. The argument types are checked later, when the types of the arguments are final.
+fn resolve_function(name: &str, args: &[Expression]) -> Res<Expression> {
+  let kind = match AggregateKind::from_name(name) {
+    Some(kind) => kind,
+    None => {
+      return Err(Error::SQLAnalysisExpressionError(format!("Unknown function {}", name)));
+    },
+  };
+
+  let arg = match args {
+    [Expression::Star(parts)] if kind == AggregateKind::Count && parts.is_empty() => None,
+    [Expression::Star(_)] => {
+      return Err(
+        Error::SQLAnalysisExpressionError(
+          format!(
+            "{} does not accept {}",
+            name,
+            if kind == AggregateKind::Count {
+              "a qualified *, use count(*)"
+            } else {
+              "*"
+            }
+          )
+        )
+      );
+    },
+    [arg] => {
+      if arg.contains_aggregate() {
+        return Err(
+          Error::SQLAnalysisExpressionError(
+            format!("Aggregate function {} cannot contain an aggregate function", name)
+          )
+        );
+      }
+      Some(Rc::new(arg.clone()))
+    },
+    _ => {
+      return Err(
+        Error::SQLAnalysisExpressionError(
+          format!("{} takes exactly one argument, got {}", name, args.len())
+        )
+      );
+    },
+  };
+
+  Ok(Expression::AggregateFunction(kind, arg))
 }
 
 // Resolves single expression into one or more expressions provided the input.
@@ -707,6 +759,11 @@ fn analysis_resolve_nodes(
     },
     LogicalPlan::UnresolvedFilter(ref expression, ref child) => {
       let output = resolve_expression(expression, &child.output()?)?;
+      if output.contains_aggregate() {
+        return Err(
+          Error::SQLAnalysisError("Aggregate functions are not allowed in WHERE".to_string())
+        );
+      }
       Ok(Some(LogicalPlan::Filter(Rc::new(output), child.clone())))
     },
     LogicalPlan::UnresolvedInsertInto(ref schema_name, ref table_name, ref columns, ref query) => {
@@ -2365,16 +2422,154 @@ mod tests {
     assert!(analyse_sql("select x.* from t x").is_ok());
   }
 
-  #[test]
-  fn test_analyse_function_not_supported_yet() {
-    for sql in ["select count(*) from t", "select max(a) + 1 from t", "select f(1)"] {
-      let err = analyse_sql(sql).unwrap_err();
-      assert!(err.to_string().contains("is not supported yet"), "{}: {}", sql, err);
+  // Returns the expressions of the top-level projection of `sql`.
+  fn project_exprs(sql: &str) -> Vec<Expression> {
+    match analyse_sql(sql).unwrap() {
+      LogicalPlan::Project(exprs, _) => exprs.as_ref().clone(),
+      other => panic!("expected Project, got {:?}", other),
     }
+  }
+
+  fn analysis_err_message(sql: &str) -> String {
+    analyse_sql(sql).unwrap_err().to_string()
+  }
+
+  #[test]
+  fn test_analyse_aggregate_functions_are_resolved() {
+    let exprs = project_exprs("select count(*), count(a), sum(a), avg(a), min(a), max(a) from t");
+    assert_eq!(exprs.len(), 6);
+    let kinds: Vec<AggregateKind> = exprs.iter().map(|e| match e {
+      Expression::AggregateFunction(kind, _) => *kind,
+      other => panic!("expected AggregateFunction, got {:?}", other),
+    }).collect();
     assert_eq!(
-      analyse_sql("select count(*) from t").unwrap_err(),
-      Error::SQLAnalysisExpressionError("Function count is not supported yet".to_string())
+      kinds,
+      vec![
+        AggregateKind::Count, AggregateKind::Count, AggregateKind::Sum,
+        AggregateKind::Avg, AggregateKind::Min, AggregateKind::Max
+      ]
     );
+    // COUNT(*) has no argument, the others have a resolved one.
+    assert!(matches!(&exprs[0], Expression::AggregateFunction(_, None)));
+    assert!(matches!(&exprs[1], Expression::AggregateFunction(_, Some(_))));
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_names_are_case_insensitive() {
+    let exprs = project_exprs("select COUNT(*), Sum(a), MAX(b) from t");
+    assert!(matches!(&exprs[0], Expression::AggregateFunction(AggregateKind::Count, None)));
+    assert!(matches!(&exprs[1], Expression::AggregateFunction(AggregateKind::Sum, Some(_))));
+    assert!(matches!(&exprs[2], Expression::AggregateFunction(AggregateKind::Max, Some(_))));
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_result_types() {
+    // Table t is (a INT, b INT, c TEXT); u is (a INT, c INT).
+    let types = |sql: &str| -> Vec<Type> {
+      project_exprs(sql).iter().map(|e| e.data_type().unwrap()).collect()
+    };
+    assert_eq!(
+      types("select count(*), count(a), count(c), count(null) from t"),
+      vec![Type::BIGINT; 4]
+    );
+    assert_eq!(
+      types("select sum(a), sum(a + 1), sum(cast(a as bigint)) from t"),
+      vec![Type::BIGINT, Type::BIGINT, Type::BIGINT]
+    );
+    assert_eq!(
+      types("select sum(cast(a as float)), sum(cast(a as double)), sum(null) from t"),
+      vec![Type::FLOAT, Type::DOUBLE, Type::NULL]
+    );
+    assert_eq!(
+      types("select avg(a), avg(cast(a as float)), avg(null) from t"),
+      vec![Type::DOUBLE; 3]
+    );
+    assert_eq!(
+      types("select min(a), max(c), min(cast(a as double)), max(a > 1), min(null) from t"),
+      vec![Type::INT, Type::TEXT, Type::DOUBLE, Type::BOOL, Type::NULL]
+    );
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_nullable() {
+    let exprs = project_exprs("select count(*), count(a), sum(a), avg(a), min(a), max(a) from t");
+    let nullable: Vec<bool> = exprs.iter().map(|e| e.nullable().unwrap()).collect();
+    assert_eq!(nullable, vec![false, false, true, true, true, true]);
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_in_expression() {
+    // Aggregates can be used inside other expressions, and take expressions as arguments.
+    let exprs = project_exprs("select count(*) + 1, -sum(a), max(a + b) as m from t");
+    assert_eq!(exprs.len(), 3);
+    assert_eq!(exprs[0].data_type().unwrap(), Type::BIGINT);
+    assert_eq!(exprs[1].data_type().unwrap(), Type::BIGINT);
+    assert_eq!(exprs[2].data_type().unwrap(), Type::INT);
+    assert!(exprs.iter().all(|e| e.contains_aggregate()));
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_argument_type_errors() {
+    assert_eq!(
+      analysis_err_message("select sum(c) from t"),
+      "Analysis error: sum does not support an argument of type TEXT"
+    );
+    assert_eq!(
+      analysis_err_message("select avg(c) from t"),
+      "Analysis error: avg does not support an argument of type TEXT"
+    );
+    assert_eq!(
+      analysis_err_message("select sum(a > 1) from t"),
+      "Analysis error: sum does not support an argument of type BOOL"
+    );
+    assert_eq!(
+      analysis_err_message("select avg(a = 1) from t"),
+      "Analysis error: avg does not support an argument of type BOOL"
+    );
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_argument_errors() {
+    let cases = [
+      ("select f(a) from t", "Unknown function f"),
+      ("select count() from t", "count takes exactly one argument, got 0"),
+      ("select count(a, b) from t", "count takes exactly one argument, got 2"),
+      ("select sum(*) from t", "sum does not accept *"),
+      ("select max(t.*) from t", "max does not accept *"),
+      ("select count(t.*) from t", "count does not accept a qualified *, use count(*)"),
+      (
+        "select max(sum(a)) from t",
+        "Aggregate function max cannot contain an aggregate function"
+      ),
+      (
+        "select count(a + count(*)) from t",
+        "Aggregate function count cannot contain an aggregate function"
+      ),
+    ];
+    for (sql, message) in cases {
+      let err = analysis_err_message(sql);
+      assert!(err.contains(message), "{}: expected '{}', got '{}'", sql, message, err);
+    }
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_not_allowed_in_where() {
+    for sql in ["select a from t where count(*) > 1", "select a from t where max(a) = a"] {
+      assert_eq!(
+        analysis_err_message(sql),
+        "Analysis error: Aggregate functions are not allowed in WHERE",
+        "{}",
+        sql
+      );
+    }
+  }
+
+  #[test]
+  fn test_analyse_aggregate_function_with_qualified_arguments() {
+    assert!(analyse_sql("select sum(t.a), count(t.b) from t").is_ok());
+    assert!(analyse_sql("select sum(x.a) from t x").is_ok());
+    assert!(analyse_sql("select sum(t.a) from t x").is_err());
+    assert!(analyse_sql("select max(u.c), min(t.c) from t, u").is_err()); // join is not supported
   }
 
   #[test]

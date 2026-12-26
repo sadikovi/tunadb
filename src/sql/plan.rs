@@ -160,6 +160,85 @@ pub fn promote_arithmetic_type(left: &Type, right: &Type) -> Res<Type> {
   }
 }
 
+// Aggregate functions, see SQL_SEMANTICS.md section 17.4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateKind {
+  Count,
+  Sum,
+  Avg,
+  Min,
+  Max,
+}
+
+impl AggregateKind {
+  // Returns the aggregate function for a normalised (lowercase) function name.
+  pub fn from_name(name: &str) -> Option<Self> {
+    match name {
+      "count" => Some(AggregateKind::Count),
+      "sum" => Some(AggregateKind::Sum),
+      "avg" => Some(AggregateKind::Avg),
+      "min" => Some(AggregateKind::Min),
+      "max" => Some(AggregateKind::Max),
+      _ => None,
+    }
+  }
+
+  pub fn name(&self) -> &'static str {
+    match self {
+      AggregateKind::Count => "count",
+      AggregateKind::Sum => "sum",
+      AggregateKind::Avg => "avg",
+      AggregateKind::Min => "min",
+      AggregateKind::Max => "max",
+    }
+  }
+
+  // COUNT is the only aggregate that is never NULL; the others are NULL for a group without
+  // non-NULL values.
+  pub fn nullable(&self) -> bool {
+    *self != AggregateKind::Count
+  }
+
+  // Returns the result type for the argument type, or an error if the function does not accept
+  // the argument type. `None` is the argument of COUNT(*).
+  pub fn result_type(&self, arg: Option<&Type>) -> Res<Type> {
+    let arg = match arg {
+      Some(tpe) => tpe,
+      None if *self == AggregateKind::Count => return Ok(Type::BIGINT),
+      None => {
+        return Err(
+          Error::SQLAnalysisExpressionError(format!("{} requires an argument", self.name()))
+        );
+      },
+    };
+
+    let unsupported = || {
+      Error::SQLAnalysisExpressionError(
+        format!("{} does not support an argument of type {}", self.name(), arg)
+      )
+    };
+
+    match self {
+      AggregateKind::Count => Ok(Type::BIGINT),
+      AggregateKind::Sum => match arg {
+        Type::NULL => Ok(Type::NULL),
+        Type::INT | Type::BIGINT => Ok(Type::BIGINT),
+        Type::FLOAT => Ok(Type::FLOAT),
+        Type::DOUBLE => Ok(Type::DOUBLE),
+        _ => Err(unsupported()),
+      },
+      AggregateKind::Avg => match arg {
+        Type::NULL | Type::INT | Type::BIGINT | Type::FLOAT | Type::DOUBLE => Ok(Type::DOUBLE),
+        _ => Err(unsupported()),
+      },
+      AggregateKind::Min | AggregateKind::Max => match arg {
+        Type::STRUCT(_) => Err(unsupported()),
+        _ => Ok(arg.clone()),
+      },
+    }
+  }
+}
+
 // Contains metadata for one or more expressions.
 pub struct ExpressionContext {
   // Origin of the expression, e.g. `schema.table` or `alias` path to find the expression.
@@ -196,6 +275,9 @@ impl ExpressionContext {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
   Add(Rc<Expression>, Rc<Expression>),
+  // Resolved aggregate function, e.g. `sum(a)`. The argument is None for `COUNT(*)`, so it is
+  // never a Star.
+  AggregateFunction(AggregateKind, Option<Rc<Expression>>),
   Alias(Rc<Expression>, Rc<String> /* alias name */),
   And(Rc<Expression>, Rc<Expression>),
   CaseWhen(
@@ -253,6 +335,7 @@ impl Expression {
   pub fn name(&self) -> &str {
     match self {
       Expression::Add(_, _) => DEFAULT_EXPRESSION_NAME,
+      Expression::AggregateFunction(ref kind, _) => kind.name(),
       Expression::Alias(_, ref name) => name,
       Expression::And(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::CaseWhen(_, _) => DEFAULT_EXPRESSION_NAME,
@@ -288,11 +371,25 @@ impl Expression {
     }
   }
 
+  // Returns true if the expression is, or contains, an aggregate function.
+  pub fn contains_aggregate(&self) -> bool {
+    match self {
+      Expression::AggregateFunction(_, _) => true,
+      _ => self.children().iter().any(|child| child.contains_aggregate()),
+    }
+  }
+
   // Returns expression data type or promoted data type.
   pub fn data_type(&self) -> Res<Type> {
     match self {
       Expression::Add(ref left, ref right) => {
         promote_arithmetic_type(&left.data_type()?, &right.data_type()?)
+      },
+      Expression::AggregateFunction(ref kind, ref arg) => {
+        match arg {
+          Some(arg) => kind.result_type(Some(&arg.data_type()?)),
+          None => kind.result_type(None),
+        }
       },
       Expression::Alias(ref child, _) => child.data_type(),
       Expression::And(_, _) => Ok(Type::BOOL),
@@ -384,6 +481,7 @@ impl Expression {
   pub fn nullable(&self) -> Res<bool> {
     match self {
       Expression::Add(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
+      Expression::AggregateFunction(ref kind, _) => Ok(kind.nullable()),
       Expression::Alias(ref child, _) => child.nullable(),
       Expression::And(ref left, ref right) => Ok(left.nullable()? || right.nullable()?),
       Expression::CaseWhen(ref pairs, ref else_expr) => {
@@ -464,6 +562,14 @@ impl TreeNode<Expression> for Expression {
   fn display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Expression::Add(ref left, ref right) => display_binary!(f, left, "+", right),
+      Expression::AggregateFunction(ref kind, ref arg) => {
+        write!(f, "{}(", kind.name())?;
+        match arg {
+          Some(arg) => arg.display(f)?,
+          None => write!(f, "*")?,
+        }
+        write!(f, ")")
+      },
       Expression::Alias(ref child, ref name) => {
         child.display(f)?;
         write!(f, " as {}", name)
@@ -547,6 +653,7 @@ impl TreeNode<Expression> for Expression {
   fn children(&self) -> Vec<&Expression> {
     match self {
       Expression::Add(ref left, ref right) => vec![left, right],
+      Expression::AggregateFunction(_, ref arg) => arg.iter().map(|a| a.as_ref()).collect(),
       Expression::Alias(ref child, _) => vec![child],
       Expression::And(ref left, ref right) => vec![left, right],
       Expression::CaseWhen(ref pairs, ref else_expr) => {
@@ -596,6 +703,16 @@ impl TreeNode<Expression> for Expression {
       Expression::Add(_, _) => {
         let (left, right) = get_binary!("Add", children);
         Expression::Add(Rc::new(left), Rc::new(right))
+      },
+      Expression::AggregateFunction(ref kind, ref arg) => {
+        // COUNT(*) has no argument, and so no child.
+        let new_arg = if arg.is_some() {
+          Some(Rc::new(get_unary!("AggregateFunction", children)))
+        } else {
+          assert!(children.is_empty(), "AggregateFunction without an argument has no children");
+          None
+        };
+        Expression::AggregateFunction(*kind, new_arg)
       },
       Expression::Alias(_, ref name) => {
         let child = get_unary!("Alias", children);
@@ -1487,6 +1604,10 @@ pub mod dsl {
   pub use super::JoinType;
 
   // Expressions.
+
+  pub fn agg(kind: super::AggregateKind, arg: Option<Expression>) -> Expression {
+    Expression::AggregateFunction(kind, arg.map(Rc::new))
+  }
 
   pub fn function(name: &str, args: Vec<Expression>) -> Expression {
     Expression::Function(Rc::new(name.to_string()), Rc::new(args))
@@ -2549,6 +2670,105 @@ pub mod tests {
     let copy = trees::TreeNode::copy(&expr, vec![int(3), int(4), int(5)]);
     assert_eq!(copy, function("g", vec![int(3), int(4), int(5)]));
     assert!(trees::TreeNode::children(&function("f", vec![])).is_empty());
+  }
+
+  #[test]
+  fn test_plan_aggregate_kind_from_name() {
+    assert_eq!(AggregateKind::from_name("count"), Some(AggregateKind::Count));
+    assert_eq!(AggregateKind::from_name("sum"), Some(AggregateKind::Sum));
+    assert_eq!(AggregateKind::from_name("avg"), Some(AggregateKind::Avg));
+    assert_eq!(AggregateKind::from_name("min"), Some(AggregateKind::Min));
+    assert_eq!(AggregateKind::from_name("max"), Some(AggregateKind::Max));
+    // Names are normalised by the parser, so only lowercase names match.
+    assert_eq!(AggregateKind::from_name("COUNT"), None);
+    assert_eq!(AggregateKind::from_name("median"), None);
+    assert_eq!(AggregateKind::from_name(""), None);
+    for kind in [
+      AggregateKind::Count, AggregateKind::Sum, AggregateKind::Avg,
+      AggregateKind::Min, AggregateKind::Max
+    ] {
+      assert_eq!(AggregateKind::from_name(kind.name()), Some(kind));
+    }
+  }
+
+  #[test]
+  fn test_plan_aggregate_kind_result_type() {
+    let k = |kind: AggregateKind, tpe: Type| kind.result_type(Some(&tpe));
+    assert_eq!(AggregateKind::Count.result_type(None).unwrap(), Type::BIGINT);
+    for tpe in [Type::NULL, Type::BOOL, Type::INT, Type::DOUBLE, Type::TEXT] {
+      assert_eq!(k(AggregateKind::Count, tpe).unwrap(), Type::BIGINT);
+    }
+
+    assert_eq!(k(AggregateKind::Sum, Type::INT).unwrap(), Type::BIGINT);
+    assert_eq!(k(AggregateKind::Sum, Type::BIGINT).unwrap(), Type::BIGINT);
+    assert_eq!(k(AggregateKind::Sum, Type::FLOAT).unwrap(), Type::FLOAT);
+    assert_eq!(k(AggregateKind::Sum, Type::DOUBLE).unwrap(), Type::DOUBLE);
+    assert_eq!(k(AggregateKind::Sum, Type::NULL).unwrap(), Type::NULL);
+    assert!(k(AggregateKind::Sum, Type::TEXT).is_err());
+    assert!(k(AggregateKind::Sum, Type::BOOL).is_err());
+
+    for tpe in [Type::INT, Type::BIGINT, Type::FLOAT, Type::DOUBLE, Type::NULL] {
+      assert_eq!(k(AggregateKind::Avg, tpe).unwrap(), Type::DOUBLE);
+    }
+    assert!(k(AggregateKind::Avg, Type::TEXT).is_err());
+    assert!(k(AggregateKind::Avg, Type::BOOL).is_err());
+
+    for kind in [AggregateKind::Min, AggregateKind::Max] {
+      for tpe in [Type::NULL, Type::BOOL, Type::INT, Type::BIGINT, Type::FLOAT, Type::TEXT] {
+        assert_eq!(k(kind, tpe.clone()).unwrap(), tpe);
+      }
+      assert!(k(kind, Type::STRUCT(Fields::new(Vec::new()))).is_err());
+    }
+
+    // Only COUNT can be called without an argument.
+    for kind in [AggregateKind::Sum, AggregateKind::Avg, AggregateKind::Min, AggregateKind::Max] {
+      assert!(kind.result_type(None).is_err());
+    }
+  }
+
+  #[test]
+  fn test_plan_aggregate_kind_nullable() {
+    assert!(!AggregateKind::Count.nullable());
+    for kind in [AggregateKind::Sum, AggregateKind::Avg, AggregateKind::Min, AggregateKind::Max] {
+      assert!(kind.nullable());
+    }
+  }
+
+  #[test]
+  fn test_plan_aggregate_function_expression() {
+    let count_star = agg(AggregateKind::Count, None);
+    assert_eq!(count_star.name(), "count");
+    assert_eq!(count_star.data_type().unwrap(), Type::BIGINT);
+    assert_eq!(count_star.nullable().unwrap(), false);
+    assert!(TreeNode::children(&count_star).is_empty());
+    assert_eq!(trees::plan_output(&count_star), "count(*)");
+
+    let sum = agg(AggregateKind::Sum, Some(add(int(1), int(2))));
+    assert_eq!(sum.name(), "sum");
+    assert_eq!(sum.data_type().unwrap(), Type::BIGINT);
+    assert_eq!(sum.nullable().unwrap(), true);
+    assert_eq!(TreeNode::children(&sum), vec![&add(int(1), int(2))]);
+    assert_eq!(trees::plan_output(&sum), "sum((1) + (2))");
+  }
+
+  #[test]
+  fn test_plan_aggregate_function_copy() {
+    let sum = agg(AggregateKind::Sum, Some(int(1)));
+    assert_eq!(TreeNode::copy(&sum, vec![int(7)]), agg(AggregateKind::Sum, Some(int(7))));
+    let count_star = agg(AggregateKind::Count, None);
+    assert_eq!(TreeNode::copy(&count_star, vec![]), count_star);
+  }
+
+  #[test]
+  fn test_plan_contains_aggregate() {
+    assert!(agg(AggregateKind::Count, None).contains_aggregate());
+    assert!(add(int(1), agg(AggregateKind::Sum, Some(int(1)))).contains_aggregate());
+    assert!(alias(cast(agg(AggregateKind::Max, Some(int(1))), Type::BIGINT), "m")
+      .contains_aggregate());
+    assert!(!add(int(1), int(2)).contains_aggregate());
+    assert!(!int(1).contains_aggregate());
+    // A function call that has not been resolved is not an aggregate yet.
+    assert!(!function("count", vec![star()]).contains_aggregate());
   }
 
   #[test]
