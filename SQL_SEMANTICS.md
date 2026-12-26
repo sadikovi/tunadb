@@ -467,6 +467,67 @@ A key can be any expression over the columns that resolve in the steps above. An
 
 ---
 
+## 17. GROUP BY and Aggregate Functions
+
+### 17.1 Syntax
+
+```sql
+SELECT select_list FROM ... [WHERE ...] [GROUP BY expr [, ...]] [HAVING condition]
+  [ORDER BY ...] [LIMIT n]
+```
+
+Aggregate functions: `COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `AVG(expr)`, `MIN(expr)`, `MAX(expr)`. Function names are case-insensitive. `DISTINCT` inside an aggregate is not supported. A query is an *aggregate query* if it has a `GROUP BY` or a `HAVING` clause, or if its select list contains an aggregate function.
+
+### 17.2 Groups
+
+The rows that pass `WHERE` are divided into groups of rows that have equal values for all grouping expressions, and the query returns one row per group. Values are equal for grouping purposes if they are equal in the sense of `=`, except that NULLs are equal to each other and NaNs are equal to each other (Section 8.6); `0.0` and `-0.0` are equal. Without a `GROUP BY`, all rows form a single group.
+
+A grouping expression is an expression over the columns of the `FROM` clause. A bare integer literal `n` refers to the `n`-th expression of the select list, which must not contain an aggregate function. Select aliases are not allowed in `GROUP BY`. Aggregate functions are not allowed in `GROUP BY` or in `WHERE`.
+
+### 17.3 The select list and HAVING
+
+Every expression of the select list and of `HAVING` is evaluated once per group, and may be:
+
+- a grouping expression, or an expression built only from grouping expressions and constants;
+- an aggregate function, whose argument is evaluated for every row of the group, or an expression that uses aggregate functions.
+
+A column of the input that is used outside of an aggregate function must therefore be part of a grouping expression, otherwise analysis fails with an error. Aggregate functions cannot be nested. A grouping expression is recognised in the select list when it is the same expression, so `SELECT a + 1 ... GROUP BY a + 1` is valid and `SELECT a ... GROUP BY a + 1` is not.
+
+`HAVING` has type `BOOL` and keeps the groups for which it evaluates to `TRUE`, as `WHERE` does (Section 12). `HAVING` without `GROUP BY` filters the single group.
+
+### 17.4 Aggregate functions
+
+All aggregate functions ignore NULL argument values.
+
+| Function | Argument | Result type | Result |
+|----------|----------|-------------|--------|
+| `COUNT(*)` | none | `BIGINT` | The number of rows in the group. |
+| `COUNT(e)` | any type | `BIGINT` | The number of rows where `e` is not NULL. |
+| `SUM(e)` | numeric | `INT` and `BIGINT`: `BIGINT`; `FLOAT`: `FLOAT`; `DOUBLE`: `DOUBLE` | The sum of the non-NULL values. |
+| `AVG(e)` | numeric | `DOUBLE` | The arithmetic mean of the non-NULL values. |
+| `MIN(e)` | numeric, `TEXT`, `BOOL` | the type of `e` | The smallest non-NULL value. |
+| `MAX(e)` | numeric, `TEXT`, `BOOL` | the type of `e` | The largest non-NULL value. |
+
+- `COUNT` is never NULL. All other aggregates return NULL if the group has no non-NULL values.
+- Integer `SUM` overflow is a runtime error, as for `+` (Section 8.4). `AVG` over integers is computed in `DOUBLE`.
+- `MIN` and `MAX` order values as `ORDER BY` does (Section 16.2): `FALSE < TRUE`, text by UTF-8 bytes, and NaN greater than every other number, so `MAX` of a group that contains a NaN is NaN.
+- A `NULL` literal argument has type `NULL`: `COUNT` of it is 0, and the other functions return NULL.
+- `SUM` and `AVG` of a non-numeric argument, and `MIN` and `MAX` of a type that cannot be ordered, are analysis errors.
+
+### 17.5 Empty input
+
+An aggregate query without `GROUP BY` always returns exactly one row, even if there are no input rows: `COUNT` is 0 and the other aggregates are NULL. With `GROUP BY`, no input rows means no groups, so no output rows.
+
+### 17.6 ORDER BY and LIMIT
+
+`ORDER BY` of an aggregate query sorts the groups. Its keys are resolved against the select list as in Section 16.3, so they can use select aliases, positions, and expressions over them. Grouping expressions and aggregate functions that are not in the select list are not supported in `ORDER BY` yet.
+
+### 17.7 Memory
+
+Aggregation keeps the state of every group in memory, one entry per distinct combination of grouping values, accounted against the query memory pool. Spilling to disk is not implemented: an aggregation that exceeds the pool aborts with a "spill to disk is not implemented" error.
+
+---
+
 ## Appendix: PostgreSQL Compatibility Notes
 
 tunadb follows PostgreSQL semantics with the following intentional differences:
@@ -476,3 +537,6 @@ tunadb follows PostgreSQL semantics with the following intentional differences:
 | `\|\|` operand types | Both must be `TEXT`; explicit cast required | Auto-casts any type to text | Simplicity; may be relaxed later |
 | NaN in comparisons | `NaN = NaN → TRUE`, NaN sorts greatest | Same | Intentional alignment with PostgreSQL (deviation from IEEE 754) |
 | Float division by zero | Runtime error | Runtime error | Intentional alignment with PostgreSQL (deviation from IEEE 754) |
+| `SUM` of `BIGINT` | `BIGINT`, overflow is a runtime error | `NUMERIC` | There is no arbitrary precision type |
+| `AVG` of integers | `DOUBLE` | `NUMERIC` | There is no arbitrary precision type |
+| `GROUP BY` select alias | Not allowed | Allowed when it names no input column | Simplicity; may be relaxed later |

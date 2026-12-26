@@ -190,6 +190,22 @@ impl<'a> Parser<'a> {
 
         parts.push(identifier_name(token.value(&self.sql)));
 
+        // Function call: name(arg, ...). The name cannot be qualified.
+        if parts.len() == 1 && self.matches(TokenType::PAREN_LEFT)? {
+          let name = parts.pop().expect("Function should have a name");
+          let mut args = Vec::new();
+          if !self.check(TokenType::PAREN_RIGHT) {
+            loop {
+              args.push(self.expression()?);
+              if !self.matches(TokenType::COMMA)? {
+                break;
+              }
+            }
+          }
+          self.consume(TokenType::PAREN_RIGHT, "Expected ')' to close the function call")?;
+          return Ok(Expression::Function(Rc::new(name), Rc::new(args)));
+        }
+
         if !self.matches(TokenType::DOT)? {
           let identifier_name = parts.pop().expect("Identifier should have at least one part");
           return Ok(Expression::Identifier(Rc::new(parts), Rc::new(identifier_name)));
@@ -2487,5 +2503,181 @@ pub mod tests {
   #[should_panic]
   fn test_parser_delete_from_join_not_allowed() {
     assert_plan("delete from t1 join t2 on a = b", empty());
+  }
+
+  //================
+  // Function calls
+  //================
+
+  #[test]
+  fn test_parser_function_count_star() {
+    assert_plan(
+      "select count(*) from test",
+      project(vec![function("count", vec![star()])], from(None, "test", None))
+    );
+  }
+
+  #[test]
+  fn test_parser_function_arguments() {
+    assert_plan(
+      "select count(a), sum(a + 1), max(b), f(), g(1, 'x', null) from test",
+      project(
+        vec![
+          function("count", vec![identifier("a")]),
+          function("sum", vec![add(identifier("a"), int(1))]),
+          function("max", vec![identifier("b")]),
+          function("f", vec![]),
+          function("g", vec![int(1), string("x"), null()]),
+        ],
+        from(None, "test", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_name_is_normalised() {
+    assert_plan(
+      "select COUNT(*), Sum(a), MAX(a) from test",
+      project(
+        vec![
+          function("count", vec![star()]),
+          function("sum", vec![identifier("a")]),
+          function("max", vec![identifier("a")]),
+        ],
+        from(None, "test", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_alias_and_whitespace() {
+    assert_plan(
+      "select count (*) as n, max(a) m from test",
+      project(
+        vec![
+          alias(function("count", vec![star()]), "n"),
+          alias(function("max", vec![identifier("a")]), "m"),
+        ],
+        from(None, "test", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_in_expressions() {
+    assert_plan(
+      "select count(*)+1, -sum(a), cast(max(a) as bigint), case when min(a)>1 then 1 end from t",
+      project(
+        vec![
+          add(function("count", vec![star()]), int(1)),
+          _minus(function("sum", vec![identifier("a")])),
+          cast(function("max", vec![identifier("a")]), Type::BIGINT),
+          case_when(
+            vec![(greater_than(function("min", vec![identifier("a")]), int(1)), int(1))],
+            None
+          ),
+        ],
+        from(None, "t", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_nested() {
+    assert_plan(
+      "select max(sum(a)) from test",
+      project(
+        vec![function("max", vec![function("sum", vec![identifier("a")])])],
+        from(None, "test", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_qualified_argument() {
+    assert_plan(
+      "select count(t.*), sum(t.a) from test t",
+      project(
+        vec![
+          function("count", vec![Expression::Star(Rc::new(vec!["t".to_string()]))]),
+          function("sum", vec![qualified_identifier(vec!["t"], "a")]),
+        ],
+        from(None, "test", Some("t"))
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_with_group_by_having_order_by() {
+    assert_plan(
+      "select a, count(*) from test group by a having count(*) > 1 order by count(*) desc",
+      sort(
+        vec![sort_key(function("count", vec![star()]), false, true)],
+        filter(
+          greater_than(function("count", vec![star()]), int(1)),
+          aggregate(
+            vec![identifier("a")],
+            vec![identifier("a"), function("count", vec![star()])],
+            from(None, "test", None)
+          )
+        )
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_function_in_where_and_values() {
+    assert_plan(
+      "select a from test where f(a) = 1",
+      project(
+        vec![identifier("a")],
+        filter(equals(function("f", vec![identifier("a")]), int(1)), from(None, "test", None))
+      )
+    );
+    assert_plan("select f(1)", local(vec![function("f", vec![int(1)])]));
+  }
+
+  #[test]
+  fn test_parser_identifier_followed_by_paren_in_other_statements() {
+    // Parentheses after a table name or in column lists are not function calls.
+    assert_plan(
+      "insert into t (a, b) values (1, 2)",
+      insert_into_values(
+        None,
+        "t",
+        vec!["a".to_string(), "b".to_string()],
+        vec![vec![int(1), int(2)]]
+      )
+    );
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected ')' to close the function call")]
+  fn test_parser_function_unclosed() {
+    assert_plan("select count(* from test", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected ')' to close the function call")]
+  fn test_parser_function_missing_comma() {
+    assert_plan("select count(a b) from test", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected expression but found ')'")]
+  fn test_parser_function_trailing_comma() {
+    assert_plan("select count(a,) from test", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Expected expression but found ','")]
+  fn test_parser_function_leading_comma() {
+    assert_plan("select count(,) from test", empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "Unexpected token '('")]
+  fn test_parser_function_qualified_name() {
+    assert_plan("select s.count(*) from test", empty());
   }
 }

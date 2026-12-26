@@ -214,6 +214,8 @@ pub enum Expression {
   Equals(Rc<Expression>, Rc<Expression>),
   GreaterThan(Rc<Expression>, Rc<Expression>),
   GreaterThanEquals(Rc<Expression>, Rc<Expression>),
+  // Unresolved function call, e.g. `count(*)`. `COUNT(*)` has a single `Star` argument.
+  Function(Rc<String> /* normalised function name */, Rc<Vec<Expression>> /* arguments */),
   Identifier(Rc<Vec<String>> /* identifier parts/origin */, Rc<String> /* name */),
   // Reads the value at a position of the row produced by the child plan.
   // Unlike ColumnRef, whose index refers to a column of a base table, an InputRef is relative to
@@ -261,6 +263,7 @@ impl Expression {
       Expression::Equals(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::GreaterThan(_, _) => DEFAULT_EXPRESSION_NAME,
       Expression::GreaterThanEquals(_, _) => DEFAULT_EXPRESSION_NAME,
+      Expression::Function(ref name, _) => name,
       Expression::Identifier(_, ref name) => name,
       Expression::InputRef(_, ref name, _, _) => name,
       Expression::IsNull(_) => DEFAULT_EXPRESSION_NAME,
@@ -325,6 +328,13 @@ impl Expression {
       Expression::GreaterThan(_, _) => Ok(Type::BOOL),
       Expression::GreaterThanEquals(_, _) => Ok(Type::BOOL),
       Expression::InputRef(_, _, ref tpe, _) => Ok(tpe.as_ref().clone()),
+      Expression::Function(ref name, _) => {
+        Err(
+          Error::SQLAnalysisExpressionError(
+            format!("Function {} does not have a data type", name)
+          )
+        )
+      },
       Expression::Identifier(ref parts, ref name) => {
         Err(
           Error::SQLAnalysisExpressionError(
@@ -400,6 +410,13 @@ impl Expression {
         Ok(left.nullable()? || right.nullable()?)
       },
       Expression::InputRef(_, _, _, nullable) => Ok(*nullable),
+      Expression::Function(ref name, _) => {
+        Err(
+          Error::SQLAnalysisExpressionError(
+            format!("Function {} does not have nullable status", name)
+          )
+        )
+      },
       Expression::Identifier(ref parts, ref name) => {
         Err(
           Error::SQLAnalysisExpressionError(
@@ -484,6 +501,16 @@ impl TreeNode<Expression> for Expression {
       Expression::InputRef(ref index, ref name, ref tpe, _) => {
         write!(f, "{}:#{}:{}", name, index, tpe)
       },
+      Expression::Function(ref name, ref args) => {
+        write!(f, "{}(", name)?;
+        for (i, arg) in args.iter().enumerate() {
+          if i > 0 {
+            write!(f, ", ")?;
+          }
+          arg.display(f)?;
+        }
+        write!(f, ")")
+      },
       Expression::Identifier(ref parts, ref name) => {
         write!(f, "${}{}{}", parts.join("."), if parts.len() == 0 { "" } else { "." }, name)
       },
@@ -538,6 +565,7 @@ impl TreeNode<Expression> for Expression {
       Expression::Equals(ref left, ref right) => vec![left, right],
       Expression::GreaterThan(ref left, ref right) => vec![left, right],
       Expression::GreaterThanEquals(ref left, ref right) => vec![left, right],
+      Expression::Function(_, ref args) => args.iter().collect(),
       Expression::Identifier(_, _) => Vec::new(),
       Expression::InputRef(_, _, _, _) => Vec::new(),
       Expression::IsNull(ref expr) => vec![expr],
@@ -613,6 +641,7 @@ impl TreeNode<Expression> for Expression {
         let (left, right) = get_binary!("GreaterThanEquals", children);
         Expression::GreaterThanEquals(Rc::new(left), Rc::new(right))
       },
+      Expression::Function(name, _) => Expression::Function(name.clone(), Rc::new(children)),
       Expression::Identifier(parts, name) => Expression::Identifier(parts.clone(), name.clone()),
       Expression::InputRef(index, name, tpe, nullable) => {
         Expression::InputRef(*index, name.clone(), tpe.clone(), *nullable)
@@ -1455,6 +1484,10 @@ pub mod dsl {
   pub use super::JoinType;
 
   // Expressions.
+
+  pub fn function(name: &str, args: Vec<Expression>) -> Expression {
+    Expression::Function(Rc::new(name.to_string()), Rc::new(args))
+  }
 
   pub fn input_ref(index: usize, name: &str, tpe: Type, nullable: bool) -> Expression {
     Expression::InputRef(index, Rc::new(name.to_string()), Rc::new(tpe), nullable)
@@ -2477,5 +2510,41 @@ pub mod tests {
         input_ref(2, DEFAULT_EXPRESSION_NAME, Type::INT, false),
       ]
     );
+  }
+
+  #[test]
+  fn test_plan_function_is_unresolved() {
+    let expr = function("count", vec![star()]);
+    assert_eq!(expr.name(), "count");
+    assert_eq!(
+      expr.data_type(),
+      Err(Error::SQLAnalysisExpressionError("Function count does not have a data type".to_string()))
+    );
+    assert_eq!(
+      expr.nullable(),
+      Err(Error::SQLAnalysisExpressionError(
+        "Function count does not have nullable status".to_string()
+      ))
+    );
+  }
+
+  #[test]
+  fn test_plan_function_display() {
+    assert_eq!(trees::plan_output(&function("f", vec![])), "f()");
+    assert_eq!(trees::plan_output(&function("count", vec![star()])), "count($*)");
+    assert_eq!(
+      trees::plan_output(&function("g", vec![add(int(1), int(2)), string("x")])),
+      "g((1) + (2), x)"
+    );
+  }
+
+  #[test]
+  fn test_plan_function_children_and_copy() {
+    let expr = function("g", vec![int(1), int(2)]);
+    assert_eq!(trees::TreeNode::children(&expr), vec![&int(1), &int(2)]);
+    // Copying with new children keeps the name and replaces the arguments.
+    let copy = trees::TreeNode::copy(&expr, vec![int(3), int(4), int(5)]);
+    assert_eq!(copy, function("g", vec![int(3), int(4), int(5)]));
+    assert!(trees::TreeNode::children(&function("f", vec![])).is_empty());
   }
 }

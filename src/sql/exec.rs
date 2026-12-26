@@ -320,6 +320,9 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
         (l, r) => unreachable!("GreaterThanEquals: unexpected type combination {:?} >= {:?}", l, r),
       }
     },
+    Expression::Function(name, _) => {
+      unreachable!("Function: unresolved function {}", name)
+    },
     Expression::Identifier(parts, name) => {
       unreachable!("Identifier: unresolved expression for parts {:?} and name {}", parts, name)
     },

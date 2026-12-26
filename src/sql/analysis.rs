@@ -259,6 +259,14 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
               )
             }
           },
+          // Functions are resolved together with their arguments, which are resolved first.
+          Expression::Function(ref name, _) => {
+            Err(
+              Error::SQLAnalysisExpressionError(
+                format!("Function {} is not supported yet", name)
+              )
+            )
+          },
           _ => Ok(None),
         }
       },
@@ -323,6 +331,10 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
           Expression::GreaterThanEquals(ref left, ref right) => {
             resolve_types_for_binary_comparison(left, right, Expression::GreaterThanEquals)
           }
+          Expression::Function(_, _) => {
+            // Should never happen, all functions must be resolved before this step runs.
+            Err(Error::SQLAnalysisExpressionError(format!("Function is unresolved")))
+          },
           Expression::Identifier(_, _) => {
             // Should never happen, all identifiers must be resolved before this step runs.
             Err(Error::SQLAnalysisExpressionError(format!("Identifier is unresolved")))
@@ -2351,6 +2363,25 @@ mod tests {
     assert!(analyse_sql("select t.* from t").is_ok());
     assert!(analyse_sql("select default.t.* from t").is_ok());
     assert!(analyse_sql("select x.* from t x").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_function_not_supported_yet() {
+    for sql in ["select count(*) from t", "select max(a) + 1 from t", "select f(1)"] {
+      let err = analyse_sql(sql).unwrap_err();
+      assert!(err.to_string().contains("is not supported yet"), "{}: {}", sql, err);
+    }
+    assert_eq!(
+      analyse_sql("select count(*) from t").unwrap_err(),
+      Error::SQLAnalysisExpressionError("Function count is not supported yet".to_string())
+    );
+  }
+
+  #[test]
+  fn test_analyse_function_arguments_are_resolved_first() {
+    // An unknown column inside a function call is reported before the function itself.
+    let err = analyse_sql("select max(zzz) from t").unwrap_err();
+    assert!(err.to_string().contains("Unknown expressions found"), "{}", err);
   }
 }
 

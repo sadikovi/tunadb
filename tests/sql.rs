@@ -1613,3 +1613,15 @@ fn test_star_with_unknown_qualifier_is_an_error() {
   assert_rows(&rows, &[&[Val::Int(1)]]);
 }
 
+//===============================
+// Function calls (parsed only)
+//===============================
+
+#[test]
+fn test_function_call_not_supported_yet() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a INT)");
+  query_err(&mut db, "SELECT count(*) FROM t", "Function count is not supported yet");
+  query_err(&mut db, "SELECT max(a) FROM t WHERE a > 1", "Function max is not supported yet");
+  query_err(&mut db, "SELECT count(* FROM t", "Expected ')' to close the function call");
+}
