@@ -520,36 +520,50 @@ fn resolve_expressions(
   Ok(resolved_expressions)
 }
 
-// Resolves ORDER BY keys.
-// Identifiers are resolved against `input`. A bare integer literal `n` is a position in the
-// select list (SQL_SEMANTICS.md section 16.3) and is replaced by `targets[n - 1]`.
+// Returns the index of the select list column at `position`, which starts from 1. The `clause` is
+// used in the error message.
+fn select_list_index(clause: &str, position: i32, select_len: usize) -> Res<usize> {
+  if position < 1 || position as usize > select_len {
+    return Err(
+      Error::SQLAnalysisError(
+        format!("{} position {} is not in select list", clause, position)
+      )
+    );
+  }
+  Ok(position as usize - 1)
+}
+
+// Returns the value of a select list expression, an alias only names the column.
+fn strip_alias(expr: &Expression) -> &Expression {
+  match expr {
+    Expression::Alias(ref child, _) => child.as_ref(),
+    other => other,
+  }
+}
+
+// Resolves ORDER BY keys, `resolve` returns the resolved expression of a key.
 fn resolve_sort_keys(
   keys: &[SortKey],
-  input: &[(Rc<ExpressionContext>, Expression)],
-  targets: &[Expression],
+  mut resolve: impl FnMut(&Expression) -> Res<Expression>,
 ) -> Res<Vec<SortKey>> {
-  let mut resolved = Vec::with_capacity(keys.len());
-  for key in keys {
-    let expr = match key.expr.as_ref() {
-      Expression::LiteralInt(position) => {
-        if *position < 1 || *position as usize > targets.len() {
-          return Err(
-            Error::SQLAnalysisError(
-              format!("ORDER BY position {} is not in select list", position)
-            )
-          );
-        }
-        // An alias only names the column, the sort needs the value.
-        match &targets[*position as usize - 1] {
-          Expression::Alias(ref child, _) => child.as_ref().clone(),
-          other => other.clone(),
-        }
-      },
-      other => resolve_expression(other, input)?,
-    };
-    resolved.push(SortKey::new(expr, key.ascending, key.nulls_first));
+  keys
+    .iter()
+    .map(|key| Ok(SortKey::new(resolve(&key.expr)?, key.ascending, key.nulls_first)))
+    .collect()
+}
+
+// Resolves the expression of an ORDER BY key against the output of the select list.
+// A bare integer literal `n` is the n-th column of the output (SQL_SEMANTICS.md section 16.3).
+fn resolve_sort_expression(
+  expr: &Expression,
+  output: &[(Rc<ExpressionContext>, Expression)],
+) -> Res<Expression> {
+  match expr {
+    Expression::LiteralInt(position) => {
+      Ok(output[select_list_index("ORDER BY", *position, output.len())?].1.clone())
+    },
+    other => resolve_expression(other, output),
   }
-  Ok(resolved)
 }
 
 // Returns true if the expression calls an aggregate function, resolved or not. Sort keys are
@@ -659,15 +673,51 @@ fn is_unknown_expression_error(err: &Error) -> bool {
   )
 }
 
+// Checks an ORDER BY key that is resolved against the input of the select list, because not all of
+// its names are in the select list. A name that is there too, but has a different value, is
+// ambiguous: SELECT -a AS a FROM t ORDER BY a + b.
+// `resolve` returns the value that the key uses for a name.
+fn assert_unambiguous_sort_names(
+  expr: &Expression,
+  select: &[Expression],
+  resolve: &mut dyn FnMut(&Expression) -> Res<Expression>,
+) -> Res<()> {
+  match expr {
+    Expression::Identifier(ref parts, ref name) if parts.is_empty() => {
+      let value = resolve(expr)?;
+      let is_ambiguous = select
+        .iter()
+        .any(|column| column.name() == name.as_str() && strip_alias(column) != &value);
+      if is_ambiguous {
+        return Err(
+          Error::SQLAnalysisError(
+            format!(
+              "Ambiguous reference {} in ORDER BY, it is both in the select list and in the \
+              FROM clause",
+              name
+            )
+          )
+        );
+      }
+      Ok(())
+    },
+    // Arguments of aggregate functions are always columns of the FROM clause.
+    Expression::Function(_, _) => Ok(()),
+    _ => {
+      for child in trees::TreeNode::children(expr) {
+        assert_unambiguous_sort_names(child, select, resolve)?;
+      }
+      Ok(())
+    },
+  }
+}
+
 // Replaces the references to the output of a projection in `expr` with the expressions that the
 // projection computes, so that `expr` can be evaluated below the projection. An alias only names
 // a column, the value is the expression it wraps.
 fn inline_projection(expr: &Expression, projection: &[Expression]) -> Expression {
   match expr {
-    Expression::InputRef(position, _, _, _) => match &projection[*position] {
-      Expression::Alias(ref child, _) => child.as_ref().clone(),
-      other => other.clone(),
-    },
+    Expression::InputRef(position, _, _, _) => strip_alias(&projection[*position]).clone(),
     _ => {
       let children = trees::TreeNode::children(expr)
         .into_iter()
@@ -675,6 +725,28 @@ fn inline_projection(expr: &Expression, projection: &[Expression]) -> Expression
         .collect();
       trees::TreeNode::copy(expr, children)
     },
+  }
+}
+
+// Resolves the expression of an ORDER BY key for a sort that is below the projection `select`.
+// The key is resolved against the output of the projection first, so it can use aliases and
+// positions. A key that is not in the select list is resolved against the input of the projection.
+fn resolve_sort_expression_below(
+  expr: &Expression,
+  select: &[Expression],
+  select_output: &[(Rc<ExpressionContext>, Expression)],
+  input_output: &[(Rc<ExpressionContext>, Expression)],
+) -> Res<Expression> {
+  match resolve_sort_expression(expr, select_output) {
+    Ok(resolved) => Ok(inline_projection(&resolved, select)),
+    Err(err) if is_unknown_expression_error(&err) => {
+      let resolved = resolve_expression(expr, input_output)?;
+      assert_unambiguous_sort_names(expr, select, &mut |name| {
+        resolve_expression(name, input_output)
+      })?;
+      Ok(resolved)
+    },
+    Err(err) => Err(err),
   }
 }
 
@@ -716,27 +788,20 @@ fn plan_aggregate_sort(keys: &[SortKey], child: &Rc<LogicalPlan>) -> Res<Logical
   let select_output = child.output()?;
   let aggregate_output = input.output()?;
   let mut aggregates = aggregates.as_ref().clone();
-  let mut resolved = Vec::with_capacity(keys.len());
-  for key in keys {
-    let expr = if contains_aggregate_call(&key.expr) {
-      let expr = resolve_expression(&key.expr, &source_output)?;
-      rewrite_over_aggregate(&expr, groups, &mut aggregates)?
-    } else if matches!(key.expr.as_ref(), Expression::LiteralInt(_)) {
-      // The position names an expression of the select list, which reads the aggregate output.
-      resolve_sort_keys(std::slice::from_ref(key), &[], select)?.remove(0).expr.as_ref().clone()
+  let resolved = resolve_sort_keys(keys, |expr| {
+    if contains_aggregate_call(expr) {
+      let mut resolve = |expr: &Expression| {
+        let resolved = resolve_expression(expr, &source_output)?;
+        rewrite_over_aggregate(&resolved, groups, &mut aggregates)
+      };
+      let resolved = resolve(expr)?;
+      assert_unambiguous_sort_names(expr, select, &mut resolve)?;
+      Ok(resolved)
     } else {
-      match resolve_sort_keys(std::slice::from_ref(key), &select_output, select) {
-        Ok(mut keys) => inline_projection(keys.remove(0).expr.as_ref(), select),
-        // A grouping column or an aggregate that is not selected.
-        Err(err) if is_unknown_expression_error(&err) => {
-          resolve_sort_keys(std::slice::from_ref(key), &aggregate_output, select)?
-            .remove(0).expr.as_ref().clone()
-        },
-        Err(err) => return Err(err),
-      }
-    };
-    resolved.push(SortKey::new(expr, key.ascending, key.nulls_first));
-  }
+      // The key can be a grouping column or an aggregate that is not selected.
+      resolve_sort_expression_below(expr, select, &select_output, &aggregate_output)
+    }
+  })?;
 
   let mut plan = LogicalPlan::Aggregate(groups.clone(), Rc::new(aggregates), source.clone());
   if let Some(condition) = having {
@@ -755,18 +820,8 @@ fn resolve_group_expression(
 ) -> Res<Expression> {
   let resolved = match expr {
     Expression::LiteralInt(position) => {
-      if *position < 1 || *position as usize > select.len() {
-        return Err(
-          Error::SQLAnalysisError(
-            format!("GROUP BY position {} is not in select list", position)
-          )
-        );
-      }
       // An alias only names the column, the grouping needs the value.
-      match &select[*position as usize - 1] {
-        Expression::Alias(ref child, _) => child.as_ref().clone(),
-        other => other.clone(),
-      }
+      strip_alias(&select[select_list_index("GROUP BY", *position, select.len())?]).clone()
     },
     other => resolve_expression(other, input)?,
   };
@@ -1094,17 +1149,19 @@ fn analysis_resolve_nodes(
       // Keys are resolved against the child's output first, so they can use select aliases and
       // positions: SELECT a AS x FROM t ORDER BY x.
       let output = child.output()?;
-      let targets: Vec<Expression> = output.iter().map(|(_, expr)| expr.clone()).collect();
-      match resolve_sort_keys(keys, &output, &targets) {
+      match resolve_sort_keys(keys, |expr| resolve_sort_expression(expr, &output)) {
         Ok(resolved) => Ok(Some(LogicalPlan::Sort(Rc::new(resolved), child.clone()))),
         Err(err) if is_unknown_expression_error(&err) => {
-          // The key may use a column that is not selected: SELECT a FROM t ORDER BY b. Sort the
+          // A key may use a column that is not selected: SELECT a FROM t ORDER BY b. Sort the
           // projection's input instead; the projection keeps the order of its input.
           match child.as_ref() {
-            LogicalPlan::Project(ref exprs, ref input) => {
-              let resolved = resolve_sort_keys(keys, &input.output()?, exprs)?;
+            LogicalPlan::Project(ref select, ref input) => {
+              let input_output = input.output()?;
+              let resolved = resolve_sort_keys(keys, |expr| {
+                resolve_sort_expression_below(expr, select, &output, &input_output)
+              })?;
               Ok(Some(LogicalPlan::Project(
-                exprs.clone(),
+                select.clone(),
                 Rc::new(LogicalPlan::Sort(Rc::new(resolved), input.clone())),
               )))
             },

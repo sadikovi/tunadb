@@ -1260,6 +1260,83 @@ fn test_order_by_position_and_not_selected_column() {
 }
 
 #[test]
+fn test_order_by_keys_are_resolved_independently() {
+  let mut db = setup();
+  query_txn_commit(&mut db, &[
+    "CREATE TABLE u (a INT, b INT, c INT)",
+    "INSERT INTO u VALUES (1, 10, 5), (2, 10, 4), (3, 20, 3), (3, 20, 2)",
+  ]);
+
+  // `a` is the alias, with or without a key that is not selected.
+  let expected: &[&[Val]] = &[&[Val::Int(-3)], &[Val::Int(-3)], &[Val::Int(-2)], &[Val::Int(-1)]];
+  for sql in [
+    "SELECT -a AS a FROM u ORDER BY a",
+    "SELECT -a AS a FROM u ORDER BY a, c",
+    "SELECT -a AS a FROM u ORDER BY 1, c",
+    "SELECT q.a FROM (SELECT -a AS a FROM u ORDER BY a, c) q",
+  ] {
+    assert_rows(&query(&mut db, sql), expected);
+  }
+
+  // An alias, an expression over an alias, and columns that are not selected.
+  let rows = query(&mut db, "SELECT b AS x, a FROM u ORDER BY x DESC, c");
+  assert_rows(&rows, &[
+    &[Val::Int(20), Val::Int(3)],
+    &[Val::Int(20), Val::Int(3)],
+    &[Val::Int(10), Val::Int(2)],
+    &[Val::Int(10), Val::Int(1)],
+  ]);
+  let rows = query(&mut db, "SELECT a + 1.5 AS x FROM u ORDER BY c / 4, x * 2 DESC, u.b LIMIT 3");
+  assert_rows(&rows, &[&[Val::Double(4.5)], &[Val::Double(4.5)], &[Val::Double(3.5)]]);
+
+  // The same for an aggregate query, where `b` is a group that is not selected.
+  let rows = query(&mut db, "SELECT -count(*) AS a FROM u GROUP BY a, b ORDER BY a, b");
+  assert_rows(&rows, &[&[Val::BigInt(-2)], &[Val::BigInt(-1)], &[Val::BigInt(-1)]]);
+
+  // A single key cannot use both an alias and a column that is not selected.
+  query_err(&mut db, "SELECT a AS x FROM u ORDER BY x + c", "Unknown expressions found");
+  query_err(&mut db, "SELECT a AS x FROM u ORDER BY x, d", "Unknown expressions found");
+  query_err(&mut db, "SELECT a AS x FROM u ORDER BY 2, c", "position 2 is not in select list");
+}
+
+#[test]
+fn test_order_by_ambiguous_reference() {
+  let mut db = setup();
+  query_txn_commit(&mut db, &[
+    "CREATE TABLE u (a INT, b INT, c INT)",
+    "INSERT INTO u VALUES (1, 3, 0), (2, 2, 0), (3, 1, 0)",
+  ]);
+
+  // `a` is -a in the select list and a column of the table, and `c` or count(*) is not selected.
+  for sql in [
+    "SELECT -a AS a FROM u ORDER BY a + c",
+    "SELECT -a AS a FROM u ORDER BY b, CASE WHEN c = 0 THEN a END",
+    "SELECT b AS a FROM u ORDER BY a + c",
+    "SELECT -a AS a FROM u GROUP BY a, c ORDER BY a + c",
+    "SELECT -a AS a FROM u GROUP BY a ORDER BY a + count(*)",
+  ] {
+    query_err(&mut db, sql, "Ambiguous reference a in ORDER BY");
+  }
+
+  let ascending: &[&[Val]] = &[&[Val::Int(1)], &[Val::Int(2)], &[Val::Int(3)]];
+  let negated: &[&[Val]] = &[&[Val::Int(-1)], &[Val::Int(-2)], &[Val::Int(-3)]];
+  for (sql, expected) in [
+    // The name has the same value in both.
+    ("SELECT a FROM u ORDER BY a + c", ascending),
+    ("SELECT a AS a FROM u ORDER BY a + c", ascending),
+    ("SELECT q.a FROM (SELECT a, c FROM u) q ORDER BY a + c", ascending),
+    ("SELECT a FROM u GROUP BY a ORDER BY a + count(*)", ascending),
+    // A qualified name is a column of the table.
+    ("SELECT -a AS a FROM u ORDER BY u.a + c", negated),
+    ("SELECT -a AS a FROM u GROUP BY a ORDER BY u.a + count(*)", negated),
+    // The argument of an aggregate function is a column of the table.
+    ("SELECT -a AS a FROM u GROUP BY a ORDER BY sum(a)", negated),
+  ] {
+    assert_rows(&query(&mut db, sql), expected);
+  }
+}
+
+#[test]
 fn test_order_by_expression() {
   let mut db = setup_sortable();
   let rows = query(&mut db, "SELECT a FROM t WHERE a IS NOT NULL ORDER BY 0 - a, b");

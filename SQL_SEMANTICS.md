@@ -453,11 +453,13 @@ The order of rows that are equal on every key is unspecified.
 
 ### 16.3 Resolving keys
 
-A key is resolved in this order:
+Every key is resolved on its own, so the meaning of a key does not depend on the other keys. A key is resolved in this order:
 
 1. **Position.** A bare integer literal `n` refers to the `n`-th column of the select list (starting at 1). It is an error if `n` is outside the list. Any other constant, including `-1` or `1 + 0`, is an ordinary expression and orders nothing.
 2. **Output column.** Identifiers are matched against the names of the select list, including aliases: `SELECT a AS x FROM t ORDER BY x`. A name that matches more than one output column is an ambiguity error.
-3. **Input column.** If the name is not in the select list, it is resolved against the columns of the `FROM` clause, so a query can be ordered by a column it does not select: `SELECT a FROM t ORDER BY b`. This only applies to a plain `SELECT`; select aliases cannot be used in that case.
+3. **Input column.** If the name is not in the select list, it is resolved against the columns of the `FROM` clause, so a query can be ordered by a column it does not select: `SELECT a FROM t ORDER BY b`. This only applies to a plain `SELECT`.
+
+A key is resolved as a whole, either against the select list or against the `FROM` clause. Different keys can use different ones, `SELECT a AS x FROM t ORDER BY x, b`, but a single key cannot mix them: `ORDER BY x + b` is an error, because `x` is not a column of `t`. If a key is resolved against the `FROM` clause, but one of its unqualified names is also in the select list with a different value, the name is ambiguous and it is an error: `SELECT -a AS a FROM t ORDER BY a + b`. Qualify the name to use the column (`t.a + b`).
 
 A key can be any expression over the columns that resolve in the steps above. An identifier that resolves in none of them is an unresolved expression error.
 
