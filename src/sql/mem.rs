@@ -134,6 +134,17 @@ impl Reservation {
     }
   }
 
+  // Takes `n` more bytes. If they do not fit, the operator has to spill its rows to disk to free
+  // memory. Spilling is not implemented yet, so this aborts with a clear message.
+  pub fn grow_or_spill(&mut self, n: usize) {
+    if !self.try_grow(n) {
+      panic!(
+        "Spill to disk is not implemented: {} needed {} bytes, available {} of {}",
+        self.owner, n, self.pool.available(), self.pool.limit()
+      );
+    }
+  }
+
   // Returns `n` bytes to the pool, saturating at the current size of the reservation.
   pub fn shrink(&mut self, n: usize) {
     let n = n.min(self.bytes);
@@ -180,15 +191,6 @@ impl MemSize for Vec<Row> {
     size_of::<Vec<Row>>() + self.capacity() * size_of::<Row>()
       + self.iter().map(|r| r.mem_size() - size_of::<Row>()).sum::<usize>()
   }
-}
-
-// The single place that signals an operator ran out of memory and should have spilled.
-// Spilling is not implemented yet, so this aborts with a clear message.
-pub fn spill_unimplemented(owner: &str, needed: usize, pool: &MemoryPool) -> ! {
-  panic!(
-    "Spill to disk is not implemented: {} needed {} bytes, available {} of {}",
-    owner, needed, pool.available(), pool.limit()
-  )
 }
 
 #[cfg(test)]
@@ -361,8 +363,12 @@ mod tests {
 
   #[test]
   #[should_panic(expected = "Spill to disk is not implemented: Sort needed 50 bytes")]
-  fn test_spill_unimplemented() {
+  fn test_reservation_grow_or_spill() {
     let pool = MemoryPool::new(10);
-    spill_unimplemented("Sort", 50, &pool);
+    let mut res = pool.reservation("Sort");
+    res.grow_or_spill(10);
+    assert_eq!(res.size(), 10);
+    res.clear();
+    res.grow_or_spill(50);
   }
 }

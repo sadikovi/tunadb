@@ -249,9 +249,6 @@ fn resolve_types_for_case_when(
 // Expression resolution
 //=======================
 
-// Error message prefix for identifiers that do not match any input column.
-const UNKNOWN_EXPRESSIONS_MESSAGE: &str = "Unknown expressions found";
-
 enum ExpressionRule<'a> {
   ResolveIdentifiers(&'a [(Rc<ExpressionContext>, Expression)]),
   ResolveTypes,
@@ -272,11 +269,7 @@ impl<'a> trees::Rule<Expression> for ExpressionRule<'a> {
 
             if identifier_matches.is_empty() {
               // We could not resolve the identifier.
-              Err(
-                Error::SQLAnalysisExpressionError(
-                  format!("{}: {:?}", UNKNOWN_EXPRESSIONS_MESSAGE, expr)
-                )
-              )
+              Err(Error::SQLUnknownExpression(format!("{:?}", expr)))
             } else if identifier_matches.len() == 1 {
               Ok(identifier_matches.pop().cloned())
             } else {
@@ -531,11 +524,7 @@ fn resolve_expressions(
 
         // A qualifier that matches no relation is an error, as for a column.
         if !matched && !parts.is_empty() {
-          return Err(
-            Error::SQLAnalysisExpressionError(
-              format!("{}: {:?}", UNKNOWN_EXPRESSIONS_MESSAGE, expr)
-            )
-          );
+          return Err(Error::SQLUnknownExpression(format!("{:?}", expr)));
         }
       },
       _ => resolved_expressions.push(resolve_expression(expr, input)?),
@@ -690,14 +679,6 @@ fn plan_aggregate(
   Ok(LogicalPlan::Project(Rc::new(projection), Rc::new(plan)))
 }
 
-// Returns true if the error says that an identifier is unknown.
-fn is_unknown_expression_error(err: &Error) -> bool {
-  matches!(
-    err,
-    Error::SQLAnalysisExpressionError(msg) if msg.starts_with(UNKNOWN_EXPRESSIONS_MESSAGE)
-  )
-}
-
 // Checks an ORDER BY key that is resolved against the input of the select list, because not all of
 // its names are in the select list. A name that is there too, but has a different value, is
 // ambiguous: SELECT -a AS a FROM t ORDER BY a + b.
@@ -764,7 +745,7 @@ fn resolve_sort_expression_below(
 ) -> Res<Expression> {
   match resolve_sort_expression(expr, select_output) {
     Ok(resolved) => Ok(inline_projection(&resolved, select)),
-    Err(err) if is_unknown_expression_error(&err) => {
+    Err(Error::SQLUnknownExpression(_)) => {
       let resolved = resolve_expression(expr, input_output)?;
       assert_unambiguous_sort_names(expr, select, &mut |name| {
         resolve_expression(name, input_output)
@@ -1131,7 +1112,7 @@ fn analysis_resolve_nodes(
       let output = child.output()?;
       match resolve_sort_keys(keys, |expr| resolve_sort_expression(expr, &output)) {
         Ok(resolved) => Ok(Some(LogicalPlan::Sort(Rc::new(resolved), child.clone()))),
-        Err(err) if is_unknown_expression_error(&err) => {
+        Err(err @ Error::SQLUnknownExpression(_)) => {
           // A key may use a column that is not selected: SELECT a FROM t ORDER BY b. Sort the
           // projection's input instead; the projection keeps the order of its input.
           match child.as_ref() {

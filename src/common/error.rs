@@ -12,6 +12,8 @@ pub enum Error {
   // SQL analysis errors.
   SQLAnalysisError(String /* error message */),
   SQLAnalysisExpressionError(String /* error message */),
+  // An identifier does not match any of the input columns.
+  SQLUnknownExpression(String /* expression */),
 
   SQLExecutionError(String /* error message */),
 
@@ -38,6 +40,9 @@ impl std::fmt::Display for Error {
       Error::SQLParseError(msg) => write!(f, "Parse error: {}", msg),
       Error::SQLAnalysisError(msg) => write!(f, "Analysis error: {}", msg),
       Error::SQLAnalysisExpressionError(msg) => write!(f, "Analysis error: {}", msg),
+      Error::SQLUnknownExpression(expr) => {
+        write!(f, "Analysis error: Unknown expressions found: {}", expr)
+      },
       Error::SQLExecutionError(msg) => write!(f, "Execution error: {}", msg),
       Error::OperationIsNotAllowed(msg) => write!(f, "Operation not allowed: {}", msg),
       Error::SchemaAlreadyExists(s) => write!(f, "Schema already exists: {}", s),

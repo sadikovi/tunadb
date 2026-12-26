@@ -92,6 +92,65 @@ pub enum TokenType {
   EOF
 }
 
+// Keywords and their token types. Keywords are not case-sensitive.
+const KEYWORDS: &[(&str, TokenType)] = &[
+  ("ALL", TokenType::ALL),
+  ("AND", TokenType::AND),
+  ("AS", TokenType::AS),
+  ("ASC", TokenType::ASC),
+  ("BETWEEN", TokenType::BETWEEN),
+  ("BY", TokenType::BY),
+  ("CASCADE", TokenType::CASCADE),
+  ("CASE", TokenType::CASE),
+  ("CAST", TokenType::CAST),
+  ("CREATE", TokenType::CREATE),
+  ("CROSS", TokenType::CROSS),
+  ("DELETE", TokenType::DELETE),
+  ("DESC", TokenType::DESC),
+  ("DESCRIBE", TokenType::DESCRIBE),
+  ("DISTINCT", TokenType::DISTINCT),
+  ("DROP", TokenType::DROP),
+  ("ELSE", TokenType::ELSE),
+  ("END", TokenType::END),
+  ("EXISTS", TokenType::EXISTS),
+  ("EXPLAIN", TokenType::EXPLAIN),
+  ("EXTENDED", TokenType::EXTENDED),
+  ("FALSE", TokenType::FALSE),
+  ("FROM", TokenType::FROM),
+  ("FULL", TokenType::FULL),
+  ("GROUP", TokenType::GROUP),
+  ("HAVING", TokenType::HAVING),
+  ("IN", TokenType::IN),
+  ("INNER", TokenType::INNER),
+  ("INSERT", TokenType::INSERT),
+  ("INTO", TokenType::INTO),
+  ("IS", TokenType::IS),
+  ("JOIN", TokenType::JOIN),
+  ("LEFT", TokenType::LEFT),
+  ("LIKE", TokenType::LIKE),
+  ("LIMIT", TokenType::LIMIT),
+  ("NOT", TokenType::NOT),
+  ("NULL", TokenType::NULL),
+  ("ON", TokenType::ON),
+  ("OR", TokenType::OR),
+  ("ORDER", TokenType::ORDER),
+  ("OUTER", TokenType::OUTER),
+  ("RIGHT", TokenType::RIGHT),
+  ("SCHEMA", TokenType::SCHEMA),
+  ("SCHEMAS", TokenType::SCHEMAS),
+  ("SELECT", TokenType::SELECT),
+  ("SHOW", TokenType::SHOW),
+  ("TABLE", TokenType::TABLE),
+  ("TABLES", TokenType::TABLES),
+  ("THEN", TokenType::THEN),
+  ("TRUE", TokenType::TRUE),
+  ("UNION", TokenType::UNION),
+  ("VALUES", TokenType::VALUES),
+  ("WHEN", TokenType::WHEN),
+  ("WHERE", TokenType::WHERE),
+  ("WITH", TokenType::WITH),
+];
+
 // Error messages.
 const ERROR_AMBIGUOUS_TRAILING_NUM_LITERAL: &str = "Ambiguous trailing of the numeric literal";
 const ERROR_ILLEGAL_CHARACTER: &str = "Illegal character";
@@ -287,127 +346,13 @@ impl<'a> Scanner<'a> {
     self._new_token(TokenType::ERROR, Some(msg))
   }
 
-  #[inline]
-  fn match_keyword(&self, expected: &[u8]) -> bool {
-    expected.eq_ignore_ascii_case(&self.input[self.start..self.end])
-  }
-
+  // Returns the type of the keyword, or IDENTIFIER if the consumed characters are not a keyword.
   #[inline]
   fn identifier_type(&self) -> TokenType {
-    // We have already consumed the identifier, we just need to match the string.
-    if self.match_keyword(b"ALL") {
-      TokenType::ALL
-    } else if self.match_keyword(b"AND") {
-      TokenType::AND
-    } else if self.match_keyword(b"AS") {
-      TokenType::AS
-    } else if self.match_keyword(b"BETWEEN") {
-      TokenType::BETWEEN
-    } else if self.match_keyword(b"BY") {
-      TokenType::BY
-    } else if self.match_keyword(b"CASCADE") {
-      TokenType::CASCADE
-    } else if self.match_keyword(b"CASE") {
-      TokenType::CASE
-    } else if self.match_keyword(b"CAST") {
-      TokenType::CAST
-    } else if self.match_keyword(b"CREATE") {
-      TokenType::CREATE
-    } else if self.match_keyword(b"DELETE") {
-      TokenType::DELETE
-    } else if self.match_keyword(b"DESCRIBE") {
-      TokenType::DESCRIBE
-    } else if self.match_keyword(b"DISTINCT") {
-      TokenType::DISTINCT
-    } else if self.match_keyword(b"DROP") {
-      TokenType::DROP
-    } else if self.match_keyword(b"ELSE") {
-      TokenType::ELSE
-    } else if self.match_keyword(b"END") {
-      TokenType::END
-    } else if self.match_keyword(b"EXISTS") {
-      TokenType::EXISTS
-    } else if self.match_keyword(b"EXPLAIN") {
-      TokenType::EXPLAIN
-    } else if self.match_keyword(b"EXTENDED") {
-      TokenType::EXTENDED
-    } else if self.match_keyword(b"FALSE") {
-      TokenType::FALSE
-    } else if self.match_keyword(b"FROM") {
-      TokenType::FROM
-    } else if self.match_keyword(b"GROUP") {
-      TokenType::GROUP
-    } else if self.match_keyword(b"IN") {
-      TokenType::IN
-    } else if self.match_keyword(b"INSERT") {
-      TokenType::INSERT
-    } else if self.match_keyword(b"INTO") {
-      TokenType::INTO
-    } else if self.match_keyword(b"IS") {
-      TokenType::IS
-    } else if self.match_keyword(b"LIKE") {
-      TokenType::LIKE
-    } else if self.match_keyword(b"LIMIT") {
-      TokenType::LIMIT
-    } else if self.match_keyword(b"NOT") {
-      TokenType::NOT
-    } else if self.match_keyword(b"NULL") {
-      TokenType::NULL
-    } else if self.match_keyword(b"OR") {
-      TokenType::OR
-    } else if self.match_keyword(b"ORDER") {
-      TokenType::ORDER
-    } else if self.match_keyword(b"SCHEMA") {
-      TokenType::SCHEMA
-    } else if self.match_keyword(b"SCHEMAS") {
-      TokenType::SCHEMAS
-    } else if self.match_keyword(b"SELECT") {
-      TokenType::SELECT
-    } else if self.match_keyword(b"SHOW") {
-      TokenType::SHOW
-    } else if self.match_keyword(b"TABLE") {
-      TokenType::TABLE
-    } else if self.match_keyword(b"TABLES") {
-      TokenType::TABLES
-    } else if self.match_keyword(b"THEN") {
-      TokenType::THEN
-    } else if self.match_keyword(b"TRUE") {
-      TokenType::TRUE
-    } else if self.match_keyword(b"UNION") {
-      TokenType::UNION
-    } else if self.match_keyword(b"VALUES") {
-      TokenType::VALUES
-    } else if self.match_keyword(b"WHEN") {
-      TokenType::WHEN
-    } else if self.match_keyword(b"WHERE") {
-      TokenType::WHERE
-    } else if self.match_keyword(b"WITH") {
-      TokenType::WITH
-    } else if self.match_keyword(b"ASC") {
-      TokenType::ASC
-    } else if self.match_keyword(b"CROSS") {
-      TokenType::CROSS
-    } else if self.match_keyword(b"DESC") {
-      TokenType::DESC
-    } else if self.match_keyword(b"FULL") {
-      TokenType::FULL
-    } else if self.match_keyword(b"HAVING") {
-      TokenType::HAVING
-    } else if self.match_keyword(b"INNER") {
-      TokenType::INNER
-    } else if self.match_keyword(b"JOIN") {
-      TokenType::JOIN
-    } else if self.match_keyword(b"LEFT") {
-      TokenType::LEFT
-    } else if self.match_keyword(b"ON") {
-      TokenType::ON
-    } else if self.match_keyword(b"OUTER") {
-      TokenType::OUTER
-    } else if self.match_keyword(b"RIGHT") {
-      TokenType::RIGHT
-    } else {
-      TokenType::IDENTIFIER
-    }
+    let value = &self.input[self.start..self.end];
+    KEYWORDS.iter()
+      .find(|(keyword, _)| keyword.as_bytes().eq_ignore_ascii_case(value))
+      .map_or(TokenType::IDENTIFIER, |(_, tpe)| *tpe)
   }
 
   #[inline]

@@ -16,7 +16,7 @@ use crate::sql::catalog::{
   INFORMATION_SCHEMA_SCHEMATA,
 };
 use crate::sql::key::{KeyValue, cmp_key_values, encode_key_part};
-use crate::sql::mem::{MemSize, MemoryPool, Reservation, spill_unimplemented};
+use crate::sql::mem::{MemSize, MemoryPool, Reservation};
 use crate::sql::plan::{
   AggregateKind,
   Expression,
@@ -714,10 +714,8 @@ fn join_rows(
   for result in right {
     let row = result?;
     let cost = row.mem_size();
-    if !reservation.try_grow(cost) {
-      // TODO: partition both sides by the join key and join the partitions one by one.
-      spill_unimplemented("Join", cost, pool);
-    }
+    // TODO: partition both sides by the join key and join the partitions one by one.
+    reservation.grow_or_spill(cost);
     right_bytes += cost;
     right_rows.push(row);
   }
@@ -726,9 +724,7 @@ fn join_rows(
   let mut joined_rows: Vec<Row> = Vec::new();
   let mut push = |reservation: &mut Reservation, row: Row| {
     let cost = row.mem_size();
-    if !reservation.try_grow(cost) {
-      spill_unimplemented("Join", cost, pool);
-    }
+    reservation.grow_or_spill(cost);
     joined_rows.push(row);
   };
 
@@ -805,10 +801,8 @@ fn sort_rows(
 
     let key_cost = size_of::<Vec<u8>>() + key.capacity();
     let cost = row.mem_size() + key_cost;
-    if !reservation.try_grow(cost) {
-      // TODO: sort what is buffered, write it out as a run, and merge the runs at the end.
-      spill_unimplemented("Sort", cost, pool);
-    }
+    // TODO: sort what is buffered, write it out as a run, and merge the runs at the end.
+    reservation.grow_or_spill(cost);
     key_bytes += key_cost;
     entries.push((key, row));
   }
@@ -1078,10 +1072,8 @@ fn aggregate_rows(
       None => {
         let group = new_group(values);
         let cost = group_cost(&group, key.capacity());
-        if !reservation.try_grow(cost) {
-          // TODO: write the groups out and merge them, or aggregate partitions one at a time.
-          spill_unimplemented("Aggregate", cost, pool);
-        }
+        // TODO: write the groups out and merge them, or aggregate partitions one at a time.
+        reservation.grow_or_spill(cost);
         states.push(group);
         index.insert(key, states.len() - 1);
         states.len() - 1
@@ -1097,9 +1089,7 @@ fn aggregate_rows(
       };
       let delta = accumulator.update(&value)?;
       if delta > 0 {
-        if !reservation.try_grow(delta as usize) {
-          spill_unimplemented("Aggregate", delta as usize, pool);
-        }
+        reservation.grow_or_spill(delta as usize);
       } else if delta < 0 {
         reservation.shrink((-delta) as usize);
       }
@@ -1126,10 +1116,7 @@ fn aggregate_rows(
   drop(states);
   drop(index);
   reservation.clear();
-  let cost = rows.mem_size();
-  if !reservation.try_grow(cost) {
-    spill_unimplemented("Aggregate", cost, pool);
-  }
+  reservation.grow_or_spill(rows.mem_size());
   Ok(RowIter::from_reserved(rows, reservation))
 }
 
