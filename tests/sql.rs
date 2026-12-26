@@ -1966,11 +1966,6 @@ fn test_aggregate_order_by_and_limit() {
   // Qualified keys.
   let rows = query(&mut db, "SELECT k, count(*) FROM g GROUP BY k ORDER BY g.k LIMIT 1");
   assert_rows(&rows, &[&[Val::Text("x"), Val::BigInt(2)]]);
-  query_err(
-    &mut db,
-    "SELECT k FROM g GROUP BY k ORDER BY count(*)",
-    "Aggregate functions in ORDER BY are not supported yet"
-  );
 }
 
 #[test]
@@ -2716,4 +2711,205 @@ fn test_join_explain() {
   assert!(text.contains("NestedLoopJoin(Left, "), "{}", text);
   assert!(text.contains("SeqScan(default.emp)"), "{}", text);
   assert!(text.contains("SeqScan(default.dept)"), "{}", text);
+}
+
+//=============================
+// Aggregates in ORDER BY
+//=============================
+
+// The groups of `setup_groups`, as (k, count(*), sum(i), max(d)):
+//   x: 2, 3, 2.0    y: 2, 3, 4.0    NULL: 2, 11, 6.0
+
+fn keys_of(rows: &[Row]) -> Vec<Option<String>> {
+  rows.iter().map(|row| {
+    if row.is_null(0) { None } else { Some(row.get_str(0).to_string()) }
+  }).collect()
+}
+
+fn some(key: &str) -> Option<String> {
+  Some(key.to_string())
+}
+
+#[test]
+fn test_order_by_aggregate_that_is_not_selected() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY sum(i) DESC, k");
+  assert_eq!(rows[0].num_fields(), 1);
+  assert_eq!(keys_of(&rows), vec![None, some("x"), some("y")]);
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY max(d) DESC");
+  assert_eq!(keys_of(&rows), vec![None, some("y"), some("x")]);
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY max(d)");
+  assert_eq!(keys_of(&rows), vec![some("x"), some("y"), None]);
+  // COUNT of a column ignores NULLs: x has 2 values of i, y 1 and the NULL group 2.
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY count(i), k");
+  assert_eq!(keys_of(&rows), vec![some("y"), some("x"), None]);
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY avg(d)");
+  assert_eq!(keys_of(&rows), vec![some("x"), some("y"), None]);
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY min(i) DESC, k");
+  // min(i): x 1, y 3, NULL 5.
+  assert_eq!(keys_of(&rows), vec![None, some("y"), some("x")]);
+}
+
+#[test]
+fn test_order_by_aggregate_that_is_selected() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT k, sum(i) FROM g GROUP BY k ORDER BY sum(i) DESC, k"
+  );
+  assert_rows(&rows, &[
+    &[Val::Null, Val::BigInt(11)],
+    &[Val::Text("x"), Val::BigInt(3)],
+    &[Val::Text("y"), Val::BigInt(3)],
+  ]);
+  // The same aggregate through an alias and a position.
+  let rows = query(
+    &mut db,
+    "SELECT k, sum(i) AS s FROM g GROUP BY k ORDER BY s DESC, 1"
+  );
+  assert_eq!(keys_of(&rows), vec![None, some("x"), some("y")]);
+  // A selected aggregate and one that is not.
+  let rows = query(
+    &mut db,
+    "SELECT k, count(*) FROM g GROUP BY k ORDER BY count(*) DESC, sum(i) DESC, k"
+  );
+  assert_rows(&rows, &[
+    &[Val::Null, Val::BigInt(2)],
+    &[Val::Text("x"), Val::BigInt(2)],
+    &[Val::Text("y"), Val::BigInt(2)],
+  ]);
+}
+
+#[test]
+fn test_order_by_expression_of_aggregates() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY sum(i) * -1, k");
+  assert_eq!(keys_of(&rows), vec![None, some("x"), some("y")]);
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY sum(i) + count(*) DESC, k");
+  assert_eq!(keys_of(&rows), vec![None, some("x"), some("y")]);
+  let rows = query(
+    &mut db,
+    "SELECT k FROM g GROUP BY k ORDER BY CASE WHEN sum(i) > 5 THEN 0 ELSE 1 END, k DESC"
+  );
+  assert_eq!(keys_of(&rows), vec![None, some("y"), some("x")]);
+  // A grouping column in the same expression as an aggregate.
+  let rows = query(&mut db, "SELECT i FROM g GROUP BY i ORDER BY i * 10 - count(*), i LIMIT 3");
+  // i is NULL, 1, 2, 3, 5, 6: NULL sorts last.
+  assert_eq!(rows.iter().map(|r| r.get_i32(0)).collect::<Vec<_>>(), vec![1, 2, 3]);
+}
+
+#[test]
+fn test_order_by_aggregate_with_nulls() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE n (g INT, v INT)");
+  query_txn_commit(&mut db, &[
+    "INSERT INTO n VALUES (1, NULL)",
+    "INSERT INTO n VALUES (2, 5)",
+    "INSERT INTO n VALUES (3, NULL)",
+    "INSERT INTO n VALUES (3, NULL)",
+  ]);
+  // SUM of only NULLs is NULL, and NULLs are last in ascending and first in descending order.
+  let ints = |rows: &[Row]| rows.iter().map(|r| r.get_i32(0)).collect::<Vec<_>>();
+  let rows = query(&mut db, "SELECT g FROM n GROUP BY g ORDER BY sum(v), g");
+  assert_eq!(ints(&rows), vec![2, 1, 3]);
+  let rows = query(&mut db, "SELECT g FROM n GROUP BY g ORDER BY sum(v) DESC, g DESC");
+  assert_eq!(ints(&rows), vec![3, 1, 2]);
+  let rows = query(&mut db, "SELECT g FROM n GROUP BY g ORDER BY sum(v) NULLS FIRST, g");
+  assert_eq!(ints(&rows), vec![1, 3, 2]);
+  let rows = query(&mut db, "SELECT g FROM n GROUP BY g ORDER BY count(*) DESC, g");
+  assert_eq!(ints(&rows), vec![3, 1, 2]);
+}
+
+#[test]
+fn test_order_by_aggregate_with_having_and_limit() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT k FROM g GROUP BY k HAVING count(*) > 1 ORDER BY sum(i) DESC, k"
+  );
+  assert_eq!(keys_of(&rows), vec![None, some("x"), some("y")]);
+  // HAVING on a different aggregate than the key.
+  let rows = query(
+    &mut db,
+    "SELECT k FROM g GROUP BY k HAVING max(d) > 2.5 ORDER BY sum(i)"
+  );
+  assert_eq!(keys_of(&rows), vec![some("y"), None]);
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k ORDER BY sum(i) DESC LIMIT 1");
+  assert_eq!(keys_of(&rows), vec![None]);
+  let rows = query(&mut db, "SELECT k, count(*) FROM g GROUP BY k ORDER BY sum(d) LIMIT 2");
+  assert_eq!(keys_of(&rows), vec![some("x"), some("y")]);
+}
+
+#[test]
+fn test_order_by_aggregate_without_group_by() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT max(i) FROM g ORDER BY min(i)");
+  assert_rows(&rows, &[&[Val::Int(6)]]);
+  // An empty input still has one group.
+  let rows = query(&mut db, "SELECT count(*) FROM g WHERE i > 100 ORDER BY sum(i)");
+  assert_rows(&rows, &[&[Val::BigInt(0)]]);
+}
+
+#[test]
+fn test_order_by_aggregate_over_a_join() {
+  let mut db = setup_joins();
+  let rows = query(
+    &mut db,
+    "SELECT d.title FROM emp e JOIN dept d ON e.dept = d.id \
+      GROUP BY d.title ORDER BY count(*) DESC, d.title"
+  );
+  assert_rows(&rows, &[&[Val::Text("eng")], &[Val::Text("ops")]]);
+  let rows = query(
+    &mut db,
+    "SELECT d.title FROM dept d LEFT JOIN emp e ON e.dept = d.id \
+      GROUP BY d.title ORDER BY count(e.id), max(e.name) DESC, d.title"
+  );
+  // count(e.id): ghost 0, hr 0, ops 1, eng 2. max(name) is NULL for ghost and hr: first when
+  // descending.
+  assert_rows(&rows, &[
+    &[Val::Text("ghost")],
+    &[Val::Text("hr")],
+    &[Val::Text("ops")],
+    &[Val::Text("eng")],
+  ]);
+}
+
+#[test]
+fn test_order_by_aggregate_in_a_subquery() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT s.k FROM (SELECT k FROM g GROUP BY k ORDER BY sum(i) DESC, k LIMIT 2) s ORDER BY 1"
+  );
+  assert_eq!(keys_of(&rows), vec![some("x"), None]);
+}
+
+#[test]
+fn test_order_by_aggregate_errors() {
+  let mut db = setup_groups();
+  for (sql, message) in [
+    ("SELECT k FROM g ORDER BY count(*)", "require GROUP BY or an aggregate in the select list"),
+    ("SELECT k FROM g WHERE i > 1 ORDER BY sum(i)", "require GROUP BY or an aggregate"),
+    ("SELECT k FROM g GROUP BY k ORDER BY sum(i) + i", "must appear in the GROUP BY clause"),
+    ("SELECT k FROM g GROUP BY k ORDER BY sum(zzz)", "Unknown expressions found"),
+    ("SELECT k FROM g GROUP BY k ORDER BY sum(k)", "sum does not support an argument of type TEXT"),
+    ("SELECT k FROM g GROUP BY k ORDER BY max(sum(i))", "cannot contain an aggregate function"),
+    ("SELECT k FROM g GROUP BY k ORDER BY sum(i), 5", "ORDER BY position 5 is not in select list"),
+  ] {
+    query_err(&mut db, sql, message);
+  }
+}
+
+#[test]
+fn test_order_by_aggregate_explain() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "EXPLAIN SELECT k FROM g GROUP BY k ORDER BY sum(i) DESC");
+  let text: Vec<&str> = rows.iter().map(|r| r.get_str(0)).collect();
+  let text = text.join("\n");
+  // The sum is computed by the aggregate although it is not selected.
+  assert!(text.contains("aggregates: [sum("), "{}", text);
+  let sort = text.find("Sort").expect("Sort");
+  let project = text.find("Project").expect("Project");
+  let aggregate = text.find("Aggregate").expect("Aggregate");
+  assert!(project < sort && sort < aggregate, "{}", text);
 }

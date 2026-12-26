@@ -521,7 +521,12 @@ An aggregate query without `GROUP BY` always returns exactly one row, even if th
 
 ### 17.6 ORDER BY and LIMIT
 
-`ORDER BY` of an aggregate query sorts the groups. Its keys are resolved against the select list as in Section 16.3, so they can use select aliases, positions, and expressions over them. A key can also use a grouping column, or an expression over grouping columns, that is not in the select list, and grouping columns can be qualified (`ORDER BY t.a`). Aggregate functions in `ORDER BY` are not supported yet, whether or not they are in the select list; use a select alias or a position instead.
+`ORDER BY` of an aggregate query sorts the groups. A key is resolved in one of these ways:
+
+- A key that calls no aggregate function is resolved against the select list as in Section 16.3, so it can use select aliases, positions, and expressions over them. It can also use a grouping column, or an expression over grouping columns, that is not in the select list, and grouping columns can be qualified (`ORDER BY t.a`).
+- A key that calls an aggregate function is evaluated for each group, like an expression in the select list, so its columns must be grouping columns or arguments of aggregate functions (`ORDER BY sum(b) DESC`, `ORDER BY count(*) + a`). The function does not have to be selected, and one that is selected is computed once. Its arguments are columns of the input, so a select alias cannot be used in the same key (`ORDER BY n + sum(b)` is an error, where `n` is an alias): write the aggregate itself instead of its alias.
+
+A query that has neither `GROUP BY` nor an aggregate in the select list is not an aggregate query: `SELECT a FROM t ORDER BY count(*)` is an error, whereas PostgreSQL treats it as one. The sort does not change the columns of the result.
 
 ### 17.7 Memory
 
@@ -590,3 +595,4 @@ tunadb follows PostgreSQL semantics with the following intentional differences:
 | `SUM` of `BIGINT` | `BIGINT`, overflow is a runtime error | `NUMERIC` | There is no arbitrary precision type |
 | `AVG` of integers | `DOUBLE` | `NUMERIC` | There is no arbitrary precision type |
 | `GROUP BY` select alias | Not allowed | Allowed when it names no input column | Simplicity; may be relaxed later |
+| `ORDER BY` aggregate in a query that is not an aggregate query | Error | Makes it an aggregate query | Simplicity; may be relaxed later |

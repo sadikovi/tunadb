@@ -651,6 +651,101 @@ fn plan_aggregate(
   Ok(LogicalPlan::Project(Rc::new(projection), Rc::new(plan)))
 }
 
+// Returns true if the error says that an identifier is unknown.
+fn is_unknown_expression_error(err: &Error) -> bool {
+  matches!(
+    err,
+    Error::SQLAnalysisExpressionError(msg) if msg.starts_with(UNKNOWN_EXPRESSIONS_MESSAGE)
+  )
+}
+
+// Replaces the references to the output of a projection in `expr` with the expressions that the
+// projection computes, so that `expr` can be evaluated below the projection. An alias only names
+// a column, the value is the expression it wraps.
+fn inline_projection(expr: &Expression, projection: &[Expression]) -> Expression {
+  match expr {
+    Expression::InputRef(position, _, _, _) => match &projection[*position] {
+      Expression::Alias(ref child, _) => child.as_ref().clone(),
+      other => other.clone(),
+    },
+    _ => {
+      let children = trees::TreeNode::children(expr)
+        .into_iter()
+        .map(|child| inline_projection(child, projection))
+        .collect();
+      trees::TreeNode::copy(expr, children)
+    },
+  }
+}
+
+// Plans the ORDER BY of an aggregate query whose keys call aggregate functions
+// (SQL_SEMANTICS.md section 17.6). `child` must be the projection of an aggregate query:
+//
+//   Project(select list)                    Project(select list)
+//     [Filter(HAVING)]                 =>     Sort(keys)
+//       Aggregate(groups, aggregates)           [Filter(HAVING)]
+//                                                 Aggregate(groups, aggregates + keys')
+//
+// The sort goes below the projection so it can use values that are not selected. A key that calls
+// an aggregate function is resolved against the input of the aggregate, and the functions are
+// added to the aggregate operator. Appending them does not move the columns that the projection
+// and HAVING read. The other keys are resolved as in Section 16.3.
+fn plan_aggregate_sort(keys: &[SortKey], child: &Rc<LogicalPlan>) -> Res<LogicalPlan> {
+  let not_an_aggregate_query = || {
+    Error::SQLAnalysisError(
+      "Aggregate functions in ORDER BY require GROUP BY or an aggregate in the select list"
+        .to_string()
+    )
+  };
+  let (select, input) = match child.as_ref() {
+    LogicalPlan::Project(ref select, ref input) => (select, input),
+    _ => return Err(not_an_aggregate_query()),
+  };
+  let (having, aggregate) = match input.as_ref() {
+    LogicalPlan::Filter(ref condition, ref aggregate) => (Some(condition), aggregate),
+    _ => (None, input),
+  };
+  let (groups, aggregates, source) = match aggregate.as_ref() {
+    LogicalPlan::Aggregate(ref groups, ref aggregates, ref source) => {
+      (groups, aggregates, source)
+    },
+    _ => return Err(not_an_aggregate_query()),
+  };
+
+  let source_output = source.output()?;
+  let select_output = child.output()?;
+  let aggregate_output = input.output()?;
+  let mut aggregates = aggregates.as_ref().clone();
+  let mut resolved = Vec::with_capacity(keys.len());
+  for key in keys {
+    let expr = if contains_aggregate_call(&key.expr) {
+      let expr = resolve_expression(&key.expr, &source_output)?;
+      rewrite_over_aggregate(&expr, groups, &mut aggregates)?
+    } else if matches!(key.expr.as_ref(), Expression::LiteralInt(_)) {
+      // The position names an expression of the select list, which reads the aggregate output.
+      resolve_sort_keys(std::slice::from_ref(key), &[], select)?.remove(0).expr.as_ref().clone()
+    } else {
+      match resolve_sort_keys(std::slice::from_ref(key), &select_output, select) {
+        Ok(mut keys) => inline_projection(keys.remove(0).expr.as_ref(), select),
+        // A grouping column or an aggregate that is not selected.
+        Err(err) if is_unknown_expression_error(&err) => {
+          resolve_sort_keys(std::slice::from_ref(key), &aggregate_output, select)?
+            .remove(0).expr.as_ref().clone()
+        },
+        Err(err) => return Err(err),
+      }
+    };
+    resolved.push(SortKey::new(expr, key.ascending, key.nulls_first));
+  }
+
+  let mut plan = LogicalPlan::Aggregate(groups.clone(), Rc::new(aggregates), source.clone());
+  if let Some(condition) = having {
+    plan = LogicalPlan::Filter(condition.clone(), Rc::new(plan));
+  }
+  let sorted = LogicalPlan::Sort(Rc::new(resolved), Rc::new(plan));
+  Ok(LogicalPlan::Project(select.clone(), Rc::new(sorted)))
+}
+
 // Resolves a GROUP BY expression. A bare integer literal `n` is the n-th expression of the
 // select list (SQL_SEMANTICS.md section 17.2). Aggregate functions cannot be grouped by.
 fn resolve_group_expression(
@@ -979,15 +1074,10 @@ fn analysis_resolve_nodes(
       }
     },
     LogicalPlan::UnresolvedSort(ref keys, ref child) => {
-      // The check is made before the keys are resolved: the arguments of an aggregate are columns
-      // of the input of the aggregate, which cannot be resolved against the output.
-      // TODO: sort by an aggregate that is not selected, SQL_SEMANTICS.md section 17.6.
+      // The arguments of an aggregate are columns of the input of the aggregate, which cannot be
+      // resolved against the output of the child.
       if keys.iter().any(|key| contains_aggregate_call(&key.expr)) {
-        return Err(
-          Error::SQLAnalysisError(
-            "Aggregate functions in ORDER BY are not supported yet".to_string()
-          )
-        );
+        return plan_aggregate_sort(keys, child).map(Some);
       }
 
       // Keys are resolved against the child's output first, so they can use select aliases and
@@ -996,10 +1086,7 @@ fn analysis_resolve_nodes(
       let targets: Vec<Expression> = output.iter().map(|(_, expr)| expr.clone()).collect();
       match resolve_sort_keys(keys, &output, &targets) {
         Ok(resolved) => Ok(Some(LogicalPlan::Sort(Rc::new(resolved), child.clone()))),
-        Err(err) if matches!(
-          &err,
-          Error::SQLAnalysisExpressionError(msg) if msg.starts_with(UNKNOWN_EXPRESSIONS_MESSAGE)
-        ) => {
+        Err(err) if is_unknown_expression_error(&err) => {
           // The key may use a column that is not selected: SELECT a FROM t ORDER BY b. Sort the
           // projection's input instead; the projection keeps the order of its input.
           match child.as_ref() {
@@ -3246,18 +3333,147 @@ mod tests {
     ] {
       assert!(analyse_sql(sql).is_ok(), "{}: {:?}", sql, analyse_sql(sql).err());
     }
-    // Sorting by an aggregate that is not selected is not supported yet.
+  }
+
+  // Returns the keys of the first Sort of `sql` and its child.
+  fn find_sort(sql: &str) -> (Vec<SortKey>, Rc<LogicalPlan>) {
+    fn find(plan: &LogicalPlan) -> Option<(Vec<SortKey>, Rc<LogicalPlan>)> {
+      if let LogicalPlan::Sort(keys, child) = plan {
+        return Some((keys.as_ref().clone(), child.clone()));
+      }
+      trees::TreeNode::children(plan).into_iter().find_map(find)
+    }
+    find(&analyse_sql(sql).unwrap()).expect("expected a Sort node")
+  }
+
+  fn key_positions(keys: &[SortKey]) -> Vec<usize> {
+    keys.iter().map(|key| match key.expr.as_ref() {
+      Expression::InputRef(position, _, _, _) => *position,
+      other => panic!("expected InputRef, got {:?}", other),
+    }).collect()
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by_aggregate_not_selected() {
+    // Project(Sort(Aggregate)): the aggregate is added to the operator and the sort reads it.
+    let sql = "select a from t group by a order by count(*)";
+    match analyse_sql(sql).unwrap() {
+      LogicalPlan::Project(exprs, child) => {
+        assert_eq!(exprs.as_ref(), &vec![input_ref(0, "a", Type::INT, true)]);
+        match child.as_ref() {
+          LogicalPlan::Sort(keys, grandchild) => {
+            assert_eq!(
+              keys.as_ref(),
+              &vec![sort_key(input_ref(1, "count", Type::BIGINT, false), true, false)]
+            );
+            assert!(matches!(grandchild.as_ref(), LogicalPlan::Aggregate(_, _, _)));
+          },
+          other => panic!("expected Sort, got {:?}", other),
+        }
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+    let (groups, aggregates) = aggregate_node(sql);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(aggregates, vec![agg(AggregateKind::Count, None)]);
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by_reuses_selected_aggregates() {
+    // The select list and the key share the aggregate, which is computed once.
+    let sql = "select a, count(*) from t group by a order by count(*) desc";
+    let (groups, aggregates) = aggregate_node(sql);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(aggregates.len(), 1);
+    let (keys, _) = find_sort(sql);
+    assert_eq!(key_positions(&keys), vec![1]);
+    assert!(!keys[0].ascending);
+    // A new aggregate is appended after the existing ones.
+    let sql = "select a, count(*) from t group by a order by sum(b)";
+    let (_, aggregates) = aggregate_node(sql);
+    assert_eq!(aggregates.len(), 2);
+    assert_eq!(key_positions(&find_sort(sql).0), vec![2]);
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by_with_having_keeps_the_filter_below_the_sort() {
+    let sql = "select a from t group by a having count(*) > 1 order by sum(b)";
+    match analyse_sql(sql).unwrap() {
+      LogicalPlan::Project(_, child) => match child.as_ref() {
+        LogicalPlan::Sort(keys, grandchild) => {
+          // HAVING reads the count at position 1, the key reads the sum at position 2.
+          assert_eq!(key_positions(keys), vec![2]);
+          match grandchild.as_ref() {
+            LogicalPlan::Filter(condition, aggregate) => {
+              assert!(matches!(
+                condition.as_ref(),
+                Expression::GreaterThan(left, _)
+                  if matches!(left.as_ref(), Expression::InputRef(1, _, _, _))
+              ));
+              assert!(matches!(aggregate.as_ref(), LogicalPlan::Aggregate(_, _, _)));
+            },
+            other => panic!("expected Filter, got {:?}", other),
+          }
+        },
+        other => panic!("expected Sort, got {:?}", other),
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+    assert_eq!(aggregate_node(sql).1.len(), 2);
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by_expressions_and_several_keys() {
     for sql in [
-      "select a from t group by a order by count(*)",
-      "select a, count(*) from t group by a order by count(*)",
-      "select a from t group by a order by sum(b) desc",
+      "select a from t group by a order by sum(b) + count(*)",
+      "select a from t group by a order by sum(b) desc, a",
+      "select a, count(*) as n from t group by a order by max(b) nulls first, n desc, 1",
+      "select count(*) from t group by a order by a + 1, min(b)",
+      "select a from t group by a order by -sum(b), avg(b) * 2",
+      "select a from t group by a order by case when count(*) > 1 then 0 else 1 end",
+      // Without GROUP BY.
+      "select max(a) from t order by min(b)",
+      // The key can use a column that the grouping makes available by its qualifier.
+      "select a from t group by a order by t.a, sum(t.b)",
+      "select u.c from t join u on t.a = u.a group by u.c order by max(t.b)",
+      "select a from t group by a order by sum(b) limit 1",
     ] {
-      assert_eq!(
-        analysis_err_message(sql),
-        "Analysis error: Aggregate functions in ORDER BY are not supported yet",
-        "{}",
-        sql
-      );
+      assert!(analyse_sql(sql).is_ok(), "{}: {:?}", sql, analyse_sql(sql).err());
+    }
+    // The grouping column is the one of the aggregate operator.
+    let (keys, _) = find_sort("select a from t group by a order by sum(b) desc, a");
+    assert_eq!(key_positions(&keys), vec![1, 0]);
+    // Only the aggregates of the key are added once.
+    let (_, aggregates) =
+      aggregate_node("select a from t group by a order by sum(b), sum(b) + 1, sum(b) * 2");
+    assert_eq!(aggregates.len(), 1);
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by_errors() {
+    for (sql, message) in [
+      (
+        "select a from t order by count(*)",
+        "Aggregate functions in ORDER BY require GROUP BY or an aggregate in the select list"
+      ),
+      (
+        "select * from (select a, count(*) as n from t group by a) s order by sum(n)",
+        "Aggregate functions in ORDER BY require GROUP BY or an aggregate in the select list"
+      ),
+      ("select a from t group by a order by sum(b) + b", "must appear in the GROUP BY clause"),
+      ("select a from t group by a order by sum(zzz)", "Unknown expressions found"),
+      // A select alias is not a column of the input of the aggregate.
+      (
+        "select a, count(*) as n from t group by a order by n + sum(b)",
+        "Unknown expressions found"
+      ),
+      ("select a from t group by a order by sum(sum(b))", "cannot contain an aggregate"),
+      ("select a from t group by a order by sum(c)", "sum does not support an argument"),
+      ("select a from t group by a order by median(a)", "Unknown function median"),
+      ("select a from t group by a order by sum(b), 3", "ORDER BY position 3 is not in"),
+    ] {
+      let err = analysis_err_message(sql);
+      assert!(err.contains(message), "{}: expected '{}', got '{}'", sql, message, err);
     }
   }
 
