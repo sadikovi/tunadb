@@ -975,13 +975,6 @@ fn test_order_by_parse_error_still_reported() {
 }
 
 #[test]
-fn test_group_by_not_supported_yet() {
-  let mut db = setup();
-  query(&mut db, "CREATE TABLE t (a INT)");
-  query_err(&mut db, "SELECT a FROM t GROUP BY a HAVING a > 1", "GROUP BY and HAVING");
-}
-
-#[test]
 fn test_join_not_supported_yet() {
   let mut db = setup();
   query(&mut db, "CREATE TABLE t (a INT)");
@@ -1613,24 +1606,6 @@ fn test_star_with_unknown_qualifier_is_an_error() {
   assert_rows(&rows, &[&[Val::Int(1)]]);
 }
 
-//==================================================
-// Aggregate functions (resolved, not executed yet)
-//==================================================
-
-#[test]
-fn test_aggregate_function_not_executable_yet() {
-  let mut db = setup();
-  query(&mut db, "CREATE TABLE t (a INT, c TEXT)");
-  // Resolution works, planning stops it until the aggregate operator exists.
-  query_err(&mut db, "SELECT count(*) FROM t", "Aggregate functions are not supported yet");
-  query_err(&mut db, "SELECT max(a) + 1 FROM t", "Aggregate functions are not supported yet");
-  // Errors found by analysis come first.
-  query_err(&mut db, "SELECT sum(c) FROM t", "sum does not support an argument of type TEXT");
-  query_err(&mut db, "SELECT foo(a) FROM t", "Unknown function foo");
-  query_err(&mut db, "SELECT count(a) FROM t WHERE count(*) > 1", "not allowed in WHERE");
-  query_err(&mut db, "SELECT count(* FROM t", "Expected ')' to close the function call");
-}
-
 //=======================
 // CAST over columns
 //=======================
@@ -1644,5 +1619,548 @@ fn test_cast_of_column() {
   assert_rows(&rows, &[&[Val::BigInt(2)]]);
   let rows = query(&mut db, "SELECT a FROM t WHERE CAST(b AS BIGINT) = 30");
   assert_rows(&rows, &[&[Val::Int(3)]]);
+}
+
+//================================
+// Aggregates and GROUP BY (17)
+//================================
+
+// A table with a column of every type. Every column has a NULL, and a row has all of them.
+fn setup_all_types() -> Database {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE m (bo BOOL, i INT, l BIGINT, f FLOAT, d DOUBLE, s TEXT)");
+  query_txn_commit(&mut db, &[
+    "INSERT INTO m VALUES (true, 1, 10, CAST(1.5 AS FLOAT), 1.5, 'b')",
+    "INSERT INTO m VALUES (false, 2, 20, CAST(2.5 AS FLOAT), 2.5, 'B')",
+    "INSERT INTO m VALUES (true, 3, NULL, NULL, NULL, NULL)",
+    "INSERT INTO m VALUES (NULL, NULL, 40, CAST(0.5 AS FLOAT), 0.5, 'a')",
+  ]);
+  db
+}
+
+// Groups of text keys, with a NULL key and NULL values.
+fn setup_groups() -> Database {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE g (k TEXT, i INT, d DOUBLE)");
+  query_txn_commit(&mut db, &[
+    "INSERT INTO g VALUES ('x', 1, 1.0)",
+    "INSERT INTO g VALUES ('x', 2, 2.0)",
+    "INSERT INTO g VALUES ('y', 3, NULL)",
+    "INSERT INTO g VALUES ('y', NULL, 4.0)",
+    "INSERT INTO g VALUES (NULL, 5, 5.0)",
+    "INSERT INTO g VALUES (NULL, 6, 6.0)",
+  ]);
+  db
+}
+
+#[test]
+fn test_aggregate_count_of_every_type() {
+  let mut db = setup_all_types();
+  let rows = query(
+    &mut db,
+    "SELECT count(*), count(bo), count(i), count(l), count(f), count(d), count(s) FROM m"
+  );
+  assert_rows(&rows, &[&[
+    Val::BigInt(4), Val::BigInt(3), Val::BigInt(3), Val::BigInt(3),
+    Val::BigInt(3), Val::BigInt(3), Val::BigInt(3),
+  ]]);
+}
+
+#[test]
+fn test_aggregate_sum_result_types() {
+  // SUM of INT and BIGINT is BIGINT, FLOAT stays FLOAT and DOUBLE stays DOUBLE.
+  let mut db = setup_all_types();
+  let rows = query(&mut db, "SELECT sum(i), sum(l), sum(f), sum(d) FROM m");
+  assert_rows(&rows, &[&[Val::BigInt(6), Val::BigInt(70), Val::Float(4.5), Val::Double(4.5)]]);
+}
+
+#[test]
+fn test_aggregate_avg_is_double_for_every_numeric_type() {
+  let mut db = setup_all_types();
+  let rows = query(&mut db, "SELECT avg(i), avg(l), avg(f), avg(d) FROM m");
+  assert_rows(&rows, &[&[
+    Val::Double(2.0), Val::Double(70.0 / 3.0), Val::Double(1.5), Val::Double(1.5),
+  ]]);
+}
+
+#[test]
+fn test_aggregate_min_max_of_every_type() {
+  let mut db = setup_all_types();
+  let rows = query(&mut db, "SELECT min(bo), min(i), min(l), min(f), min(d), min(s) FROM m");
+  assert_rows(&rows, &[&[
+    Val::Bool(false), Val::Int(1), Val::BigInt(10), Val::Float(0.5), Val::Double(0.5),
+    Val::Text("B"),
+  ]]);
+  let rows = query(&mut db, "SELECT max(bo), max(i), max(l), max(f), max(d), max(s) FROM m");
+  assert_rows(&rows, &[&[
+    Val::Bool(true), Val::Int(3), Val::BigInt(40), Val::Float(2.5), Val::Double(2.5),
+    Val::Text("b"),
+  ]]);
+}
+
+#[test]
+fn test_aggregate_text_min_max_compare_bytes() {
+  // Upper case letters sort before lower case ones, and a prefix before the longer string.
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (s TEXT)");
+  query(&mut db, "INSERT INTO t VALUES ('b'), ('B'), ('a'), (''), ('ab'), ('é')");
+  let rows = query(&mut db, "SELECT min(s), max(s) FROM t");
+  assert_rows(&rows, &[&[Val::Text(""), Val::Text("é")]]);
+  let rows = query(&mut db, "SELECT min(s), max(s) FROM t WHERE s <> ''");
+  assert_rows(&rows, &[&[Val::Text("B"), Val::Text("é")]]);
+}
+
+#[test]
+fn test_aggregate_ignores_nulls() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT count(*), count(i), count(d), sum(i), avg(i), min(d), max(d) FROM g"
+  );
+  assert_rows(&rows, &[&[
+    Val::BigInt(6), Val::BigInt(5), Val::BigInt(5), Val::BigInt(17), Val::Double(17.0 / 5.0),
+    Val::Double(1.0), Val::Double(6.0),
+  ]]);
+}
+
+#[test]
+fn test_aggregate_of_only_nulls() {
+  // COUNT is 0, all other aggregates are NULL.
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (i INT, d DOUBLE, s TEXT, b BOOL)");
+  query(&mut db, "INSERT INTO t VALUES (NULL, NULL, NULL, NULL), (NULL, NULL, NULL, NULL)");
+  let rows = query(
+    &mut db,
+    "SELECT count(*), count(i), sum(i), avg(i), min(i), max(i), sum(d), min(s), max(b) FROM t"
+  );
+  assert_rows(&rows, &[&[
+    Val::BigInt(2), Val::BigInt(0), Val::Null, Val::Null, Val::Null, Val::Null, Val::Null,
+    Val::Null, Val::Null,
+  ]]);
+}
+
+#[test]
+fn test_aggregate_of_null_literal() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT count(null), sum(null), avg(null), min(null), max(null) FROM g"
+  );
+  assert_rows(&rows, &[&[Val::BigInt(0), Val::Null, Val::Null, Val::Null, Val::Null]]);
+}
+
+#[test]
+fn test_aggregate_empty_input_without_group_by_is_one_row() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT count(*), count(i), sum(i), avg(i), min(i), max(k) FROM g WHERE i > 100"
+  );
+  assert_rows(&rows, &[&[
+    Val::BigInt(0), Val::BigInt(0), Val::Null, Val::Null, Val::Null, Val::Null,
+  ]]);
+  // A table without rows.
+  query(&mut db, "CREATE TABLE e (a INT)");
+  let rows = query(&mut db, "SELECT count(*), sum(a) FROM e");
+  assert_rows(&rows, &[&[Val::BigInt(0), Val::Null]]);
+}
+
+#[test]
+fn test_aggregate_empty_input_with_group_by_is_no_rows() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k, count(*) FROM g WHERE i > 100 GROUP BY k");
+  assert_rows(&rows, &[]);
+  query(&mut db, "CREATE TABLE e (a INT)");
+  let rows = query(&mut db, "SELECT a, count(*) FROM e GROUP BY a");
+  assert_rows(&rows, &[]);
+}
+
+#[test]
+fn test_group_by_text_key_with_null_group() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k, count(*), sum(i), avg(d) FROM g GROUP BY k ORDER BY k");
+  // NULLs are one group and sort last.
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(2), Val::BigInt(3), Val::Double(1.5)],
+    &[Val::Text("y"), Val::BigInt(2), Val::BigInt(3), Val::Double(4.0)],
+    &[Val::Null, Val::BigInt(2), Val::BigInt(11), Val::Double(5.5)],
+  ]);
+}
+
+#[test]
+fn test_group_by_groups_come_in_first_seen_order() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k, count(*) FROM g GROUP BY k");
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(2)],
+    &[Val::Text("y"), Val::BigInt(2)],
+    &[Val::Null, Val::BigInt(2)],
+  ]);
+}
+
+#[test]
+fn test_group_by_key_of_every_type() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (bo BOOL, i INT, l BIGINT, f FLOAT, d DOUBLE, s TEXT)");
+  query_txn_commit(&mut db, &[
+    "INSERT INTO t VALUES (true, 1, 1, CAST(1.5 AS FLOAT), 1.5, 'a')",
+    "INSERT INTO t VALUES (true, 1, 1, CAST(1.5 AS FLOAT), 1.5, 'a')",
+    "INSERT INTO t VALUES (false, 2, 2, CAST(2.5 AS FLOAT), 2.5, 'b')",
+    "INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL)",
+    "INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL)",
+  ]);
+  for column in ["bo", "i", "l", "f", "d", "s"] {
+    let sql = format!("SELECT {}, count(*) FROM t GROUP BY {} ORDER BY {}", column, column, column);
+    let rows = query(&mut db, &sql);
+    assert_eq!(rows.len(), 3, "{}", sql);
+    // The rows with a value are (true, 1, ...) twice, and (false, 2, ...) once; the rows of the
+    // NULL group sort last. The group of true sorts after the group of false.
+    let (first, second) = if column == "bo" { (1, 2) } else { (2, 1) };
+    assert_eq!(rows[0].get_i64(1), first, "{}", sql);
+    assert_eq!(rows[1].get_i64(1), second, "{}", sql);
+    assert_eq!(rows[2].get_i64(1), 2, "NULL group of {}", column);
+    assert!(rows[2].is_null(0), "NULL group of {}", column);
+  }
+  let rows = query(
+    &mut db,
+    "SELECT i, l, f, d, s, count(*) FROM t GROUP BY i, l, f, d, s ORDER BY i"
+  );
+  assert_rows(&rows, &[
+    &[
+      Val::Int(1), Val::BigInt(1), Val::Float(1.5), Val::Double(1.5), Val::Text("a"),
+      Val::BigInt(2),
+    ],
+    &[
+      Val::Int(2), Val::BigInt(2), Val::Float(2.5), Val::Double(2.5), Val::Text("b"),
+      Val::BigInt(1),
+    ],
+    &[Val::Null, Val::Null, Val::Null, Val::Null, Val::Null, Val::BigInt(2)],
+  ]);
+}
+
+#[test]
+fn test_group_by_float_nan_and_zero() {
+  // NaNs are one group, and so are 0.0 and -0.0.
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE n (d DOUBLE)");
+  query(
+    &mut db,
+    "INSERT INTO n VALUES (CAST('NaN' AS DOUBLE)), (0.0), (-0.0), (CAST('NaN' AS DOUBLE)), (1.5)"
+  );
+  let rows = query(&mut db, "SELECT d, count(*) FROM n GROUP BY d ORDER BY d");
+  assert_eq!(rows.len(), 3);
+  assert_eq!(rows[0].get_f64(0), 0.0);
+  assert_eq!(rows[0].get_i64(1), 2);
+  assert_eq!(rows[1].get_f64(0), 1.5);
+  assert_eq!(rows[1].get_i64(1), 1);
+  assert!(rows[2].get_f64(0).is_nan());
+  assert_eq!(rows[2].get_i64(1), 2);
+  // NaN is greater than every number.
+  let rows = query(&mut db, "SELECT max(d), min(d) FROM n");
+  assert!(rows[0].get_f64(0).is_nan());
+  assert_eq!(rows[0].get_f64(1), 0.0);
+}
+
+#[test]
+fn test_group_by_text_keys_are_exact() {
+  // Keys that share a prefix, or contain a NUL-like prefix, stay apart.
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a TEXT, b TEXT)");
+  query(
+    &mut db,
+    "INSERT INTO t VALUES ('a', 'bc'), ('ab', 'c'), ('', 'abc'), ('abc', ''), ('a', 'bc')"
+  );
+  let rows = query(&mut db, "SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY a, b");
+  assert_rows(&rows, &[
+    &[Val::Text(""), Val::Text("abc"), Val::BigInt(1)],
+    &[Val::Text("a"), Val::Text("bc"), Val::BigInt(2)],
+    &[Val::Text("ab"), Val::Text("c"), Val::BigInt(1)],
+    &[Val::Text("abc"), Val::Text(""), Val::BigInt(1)],
+  ]);
+}
+
+#[test]
+fn test_group_by_multiple_columns_and_expressions() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k, i > 2, count(*) FROM g GROUP BY k, i > 2 ORDER BY k, 2");
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::Bool(false), Val::BigInt(2)],
+    &[Val::Text("y"), Val::Bool(true), Val::BigInt(1)],
+    &[Val::Text("y"), Val::Null, Val::BigInt(1)],
+    &[Val::Null, Val::Bool(true), Val::BigInt(2)],
+  ]);
+  let rows = query(&mut db, "SELECT i + 1, count(*) FROM g WHERE i < 3 GROUP BY i + 1 ORDER BY 1");
+  assert_rows(&rows, &[&[Val::Int(2), Val::BigInt(1)], &[Val::Int(3), Val::BigInt(1)]]);
+  // An expression over a grouping column.
+  let rows = query(
+    &mut db,
+    "SELECT k, i * 0 + 7, count(*) FROM g WHERE k = 'x' GROUP BY k, i ORDER BY i"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::Int(7), Val::BigInt(1)],
+    &[Val::Text("x"), Val::Int(7), Val::BigInt(1)],
+  ]);
+}
+
+#[test]
+fn test_group_by_position_and_select_alias() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    "SELECT k AS key, count(*) AS n FROM g GROUP BY 1 ORDER BY n DESC, key"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(2)],
+    &[Val::Text("y"), Val::BigInt(2)],
+    &[Val::Null, Val::BigInt(2)],
+  ]);
+  query_err(&mut db, "SELECT k AS key, count(*) FROM g GROUP BY key", "Unknown expressions found");
+  query_err(&mut db, "SELECT k FROM g GROUP BY 2", "GROUP BY position 2 is not in select list");
+}
+
+#[test]
+fn test_group_by_without_selecting_the_key() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT count(*) FROM g GROUP BY k ORDER BY k");
+  assert_rows(&rows, &[&[Val::BigInt(2)], &[Val::BigInt(2)], &[Val::BigInt(2)]]);
+  let rows = query(&mut db, "SELECT 1 FROM g GROUP BY k");
+  assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn test_having_with_group_by() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k, sum(i) FROM g GROUP BY k HAVING sum(i) > 3");
+  assert_rows(&rows, &[&[Val::Null, Val::BigInt(11)]]);
+  // HAVING with an aggregate that is not selected, and with a grouping column.
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k HAVING max(d) > 3 AND k IS NOT NULL");
+  assert_rows(&rows, &[&[Val::Text("y")]]);
+  let rows = query(&mut db, "SELECT k, count(*) FROM g GROUP BY k HAVING count(*) > 5");
+  assert_rows(&rows, &[]);
+  // A NULL condition drops the group: the sum of the values of "y" is not NULL, min(d) is.
+  let rows = query(&mut db, "SELECT k FROM g GROUP BY k HAVING min(i) > 0 ORDER BY k");
+  assert_rows(&rows, &[&[Val::Text("x")], &[Val::Text("y")], &[Val::Null]]);
+}
+
+#[test]
+fn test_having_without_group_by_filters_the_single_group() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT count(*) FROM g HAVING count(*) > 5");
+  assert_rows(&rows, &[&[Val::BigInt(6)]]);
+  let rows = query(&mut db, "SELECT count(*) FROM g HAVING count(*) > 6");
+  assert_rows(&rows, &[]);
+  let rows = query(&mut db, "SELECT sum(i) FROM g WHERE i > 100 HAVING count(*) = 0");
+  assert_rows(&rows, &[&[Val::Null]]);
+  query_err(&mut db, "SELECT k, count(*) FROM g HAVING count(*) > 1", "Column k must appear");
+}
+
+#[test]
+fn test_aggregate_order_by_and_limit() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT k, sum(i) AS s FROM g GROUP BY k ORDER BY s DESC LIMIT 2");
+  assert_rows(&rows, &[&[Val::Null, Val::BigInt(11)], &[Val::Text("x"), Val::BigInt(3)]]);
+  let rows = query(
+    &mut db,
+    "SELECT k, count(*), sum(i) FROM g GROUP BY k ORDER BY 3 DESC, 1 LIMIT 1"
+  );
+  assert_rows(&rows, &[&[Val::Null, Val::BigInt(2), Val::BigInt(11)]]);
+  // Sorting by a grouping column that is not selected.
+  let rows = query(&mut db, "SELECT count(*), sum(i) FROM g GROUP BY k ORDER BY k DESC");
+  // NULLs are first when sorting in descending order.
+  assert_rows(&rows, &[
+    &[Val::BigInt(2), Val::BigInt(11)],
+    &[Val::BigInt(2), Val::BigInt(3)],
+    &[Val::BigInt(2), Val::BigInt(3)],
+  ]);
+  // Qualified keys.
+  let rows = query(&mut db, "SELECT k, count(*) FROM g GROUP BY k ORDER BY g.k LIMIT 1");
+  assert_rows(&rows, &[&[Val::Text("x"), Val::BigInt(2)]]);
+  query_err(
+    &mut db,
+    "SELECT k FROM g GROUP BY k ORDER BY count(*)",
+    "Aggregate functions in ORDER BY are not supported yet"
+  );
+}
+
+#[test]
+fn test_aggregate_arguments_are_expressions() {
+  let mut db = setup_all_types();
+  // The argument types are promoted before aggregating.
+  let rows = query(&mut db, "SELECT sum(i + l), sum(i * 2), sum(i * 1.5), sum(f + 1) FROM m");
+  // Rows with a NULL operand are ignored: 11 + 22.
+  assert_rows(&rows, &[&[Val::BigInt(33), Val::BigInt(12), Val::Double(9.0), Val::Float(7.5)]]);
+  let rows = query(&mut db, "SELECT min(i + l), max(i + 1.5), min(s || s), max(i > 1) FROM m");
+  assert_rows(&rows, &[&[Val::BigInt(11), Val::Double(4.5), Val::Text("BB"), Val::Bool(true)]]);
+  let rows = query(&mut db, "SELECT count(i + l), count(s || 'x'), avg(i / 2) FROM m");
+  // Integer division: the values are 0, 1 and 1.
+  assert_rows(&rows, &[&[Val::BigInt(2), Val::BigInt(3), Val::Double(2.0 / 3.0)]]);
+  let rows = query(
+    &mut db,
+    "SELECT sum(CASE WHEN i > 1 THEN l ELSE i END), max(CASE WHEN i > 1 THEN s END) FROM m"
+  );
+  // The branch is NULL when the condition is NULL or the value is NULL: 1 + 20.
+  assert_rows(&rows, &[&[Val::BigInt(21), Val::Text("B")]]);
+  let rows = query(&mut db, "SELECT sum(CAST(i AS DOUBLE)), avg(CAST(l AS FLOAT)), sum(-i) FROM m");
+  assert_rows(&rows, &[&[Val::Double(6.0), Val::Double(70.0 / 3.0), Val::BigInt(-6)]]);
+}
+
+#[test]
+fn test_aggregate_results_in_expressions() {
+  let mut db = setup_groups();
+  let rows = query(
+    &mut db,
+    concat!(
+      "SELECT k, count(*) + 1, sum(i) * 2, sum(i) - count(i), avg(d) > 3 FROM g GROUP BY k ORDER ",
+      "BY k"
+    )
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(3), Val::BigInt(6), Val::BigInt(1), Val::Bool(false)],
+    &[Val::Text("y"), Val::BigInt(3), Val::BigInt(6), Val::BigInt(2), Val::Bool(true)],
+    &[Val::Null, Val::BigInt(3), Val::BigInt(22), Val::BigInt(9), Val::Bool(true)],
+  ]);
+  let rows = query(
+    &mut db,
+    "SELECT max(i) - min(i), cast(count(*) AS TEXT), max(d) IS NULL FROM g"
+  );
+  assert_rows(&rows, &[&[Val::Int(5), Val::Text("6"), Val::Bool(false)]]);
+  // The same aggregate used several times.
+  let rows = query(&mut db, "SELECT count(*), count(*) * 10 FROM g HAVING count(*) > 1");
+  assert_rows(&rows, &[&[Val::BigInt(6), Val::BigInt(60)]]);
+}
+
+#[test]
+fn test_aggregate_over_where_subquery_and_alias() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "SELECT count(*), sum(i) FROM g WHERE k = 'x'");
+  assert_rows(&rows, &[&[Val::BigInt(2), Val::BigInt(3)]]);
+  let rows = query(
+    &mut db,
+    "SELECT s.k, sum(s.i) FROM (SELECT k, i FROM g WHERE i > 1) s GROUP BY s.k ORDER BY s.k"
+  );
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(2)],
+    &[Val::Text("y"), Val::BigInt(3)],
+    &[Val::Null, Val::BigInt(11)],
+  ]);
+  let rows = query(&mut db, "SELECT x.k, max(x.i) FROM g x GROUP BY x.k ORDER BY x.k LIMIT 1");
+  assert_rows(&rows, &[&[Val::Text("x"), Val::Int(2)]]);
+  // An aggregate of aggregates through a subquery.
+  let rows = query(
+    &mut db,
+    "SELECT max(n), min(n), count(*) FROM (SELECT k, count(*) AS n FROM g GROUP BY k) c"
+  );
+  assert_rows(&rows, &[&[Val::BigInt(2), Val::BigInt(2), Val::BigInt(3)]]);
+  let rows = query(
+    &mut db,
+    "SELECT sum(n) FROM (SELECT k, sum(i) AS n FROM g GROUP BY k) c WHERE n > 3"
+  );
+  assert_rows(&rows, &[&[Val::BigInt(11)]]);
+}
+
+#[test]
+fn test_aggregate_integer_sum_widens_to_bigint() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (i INT, l BIGINT)");
+  query(&mut db, "INSERT INTO t VALUES (2147483647, 1), (2147483647, 2), (1, 3)");
+  let rows = query(&mut db, "SELECT sum(i), avg(i), sum(l) FROM t");
+  // The sum does not fit into an INT.
+  assert_rows(&rows, &[&[
+    Val::BigInt(4294967295), Val::Double(4294967295.0 / 3.0), Val::BigInt(6),
+  ]]);
+}
+
+#[test]
+fn test_aggregate_bigint_sum_overflow_is_an_error() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (l BIGINT)");
+  query(&mut db, "INSERT INTO t VALUES (9223372036854775807), (1)");
+  query_err(&mut db, "SELECT sum(l) FROM t", "out of range");
+  // Negative overflow too, and a sum that stays in range is fine.
+  query(&mut db, "CREATE TABLE u (l BIGINT)");
+  query(&mut db, "INSERT INTO u VALUES (-9223372036854775807), (-2)");
+  query_err(&mut db, "SELECT sum(l) FROM u", "out of range");
+  let rows = query(&mut db, "SELECT sum(l) FROM t WHERE l = 1");
+  assert_rows(&rows, &[&[Val::BigInt(1)]]);
+}
+
+#[test]
+fn test_aggregate_float_sum_keeps_its_type() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (f FLOAT, d DOUBLE)");
+  query(&mut db, "INSERT INTO t VALUES (CAST(0.5 AS FLOAT), 0.25), (CAST(0.25 AS FLOAT), 0.5)");
+  let rows = query(&mut db, "SELECT sum(f), sum(d), avg(f), avg(d), min(f), max(d) FROM t");
+  assert_rows(&rows, &[&[
+    Val::Float(0.75), Val::Double(0.75), Val::Double(0.375), Val::Double(0.375),
+    Val::Float(0.25), Val::Double(0.5),
+  ]]);
+}
+
+#[test]
+fn test_aggregate_column_names() {
+  let mut db = setup_groups();
+  query(&mut db, "CREATE TABLE r (k TEXT, count BIGINT, sum BIGINT)");
+  // The names of aggregate columns are the function names, and aliases rename them.
+  query(&mut db, "INSERT INTO r SELECT k, count(*), sum(i) FROM g GROUP BY k");
+  let rows = query(&mut db, "SELECT k, count, sum FROM r ORDER BY k");
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(2), Val::BigInt(3)],
+    &[Val::Text("y"), Val::BigInt(2), Val::BigInt(3)],
+    &[Val::Null, Val::BigInt(2), Val::BigInt(11)],
+  ]);
+  let rows = query(&mut db, "SELECT n FROM (SELECT count(*) AS n FROM g) c");
+  assert_rows(&rows, &[&[Val::BigInt(6)]]);
+  let rows = query(&mut db, "SELECT count FROM (SELECT count(*) FROM g) c");
+  assert_rows(&rows, &[&[Val::BigInt(6)]]);
+}
+
+#[test]
+fn test_aggregate_insert_select_checks_types() {
+  let mut db = setup_groups();
+  query(&mut db, "CREATE TABLE ok (k TEXT, n BIGINT, a DOUBLE, m INT)");
+  query(&mut db, "INSERT INTO ok SELECT k, count(*), avg(i), max(i) FROM g GROUP BY k");
+  let rows = query(&mut db, "SELECT k, n, a, m FROM ok ORDER BY k");
+  assert_rows(&rows, &[
+    &[Val::Text("x"), Val::BigInt(2), Val::Double(1.5), Val::Int(2)],
+    &[Val::Text("y"), Val::BigInt(2), Val::Double(3.0), Val::Int(3)],
+    &[Val::Null, Val::BigInt(2), Val::Double(5.5), Val::Int(6)],
+  ]);
+  // COUNT is BIGINT, which does not fit into an INT column.
+  query(&mut db, "CREATE TABLE narrow (n INT)");
+  query_err(&mut db, "INSERT INTO narrow SELECT count(*) FROM g", "Expected INT type");
+}
+
+#[test]
+fn test_aggregate_errors() {
+  let mut db = setup_all_types();
+  for (sql, message) in [
+    ("SELECT i, count(*) FROM m", "Column i must appear in the GROUP BY clause"),
+    ("SELECT s FROM m GROUP BY i", "Column s must appear in the GROUP BY clause"),
+    ("SELECT i + 1 FROM m GROUP BY i + 2", "Column i must appear in the GROUP BY clause"),
+    ("SELECT count(*) FROM m WHERE count(*) > 1", "not allowed in WHERE"),
+    ("SELECT count(*) FROM m GROUP BY count(*)", "not allowed in GROUP BY"),
+    ("SELECT max(sum(i)) FROM m", "cannot contain an aggregate function"),
+    ("SELECT sum(s) FROM m", "sum does not support an argument of type TEXT"),
+    ("SELECT sum(bo) FROM m", "sum does not support an argument of type BOOL"),
+    ("SELECT avg(s) FROM m", "avg does not support an argument of type TEXT"),
+    ("SELECT sum(*) FROM m", "sum does not accept *"),
+    ("SELECT count(i, l) FROM m", "count takes exactly one argument, got 2"),
+    ("SELECT median(i) FROM m", "Unknown function median"),
+    ("SELECT count(zzz) FROM m", "Unknown expressions found"),
+    ("SELECT i FROM m GROUP BY i HAVING i", "BOOL"),
+  ] {
+    query_err(&mut db, sql, message);
+  }
+}
+
+#[test]
+fn test_aggregate_explain() {
+  let mut db = setup_groups();
+  let rows = query(&mut db, "EXPLAIN SELECT k, count(*) FROM g GROUP BY k HAVING count(*) > 1");
+  let plan: Vec<&str> = (0..rows.len()).map(|i| rows[i].get_str(0)).collect();
+  let text = plan.join("\n");
+  assert!(text.contains("Aggregate(groups: [k:0:TEXT], aggregates: [count(*)])"), "{}", text);
+  assert!(text.contains("Filter("), "{}", text);
+  assert!(text.contains("SeqScan(default.g)"), "{}", text);
 }
 

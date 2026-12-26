@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use crate::common::error::{Error, Res};
+use crate::common::error::Res;
 use crate::sql::plan::{LogicalPlan, PhysicalPlan};
 use crate::sql::types::Fields;
 // Converts a resolved LogicalPlan into a (Fields, PhysicalPlan) pair.
@@ -14,6 +14,9 @@ pub fn plan(logical: &LogicalPlan) -> Res<(Fields, PhysicalPlan)> {
 // Recursively converts a LogicalPlan node into a PhysicalPlan node.
 fn plan_node(logical: &LogicalPlan) -> Res<PhysicalPlan> {
   match logical {
+    LogicalPlan::Aggregate(ref groups, ref aggregates, ref child) => {
+      Ok(PhysicalPlan::Aggregate(groups.clone(), aggregates.clone(), Rc::new(plan_node(child)?)))
+    },
     LogicalPlan::CreateSchema(ref name) => {
       Ok(PhysicalPlan::CreateSchema(name.clone()))
     },
@@ -55,12 +58,6 @@ fn plan_node(logical: &LogicalPlan) -> Res<PhysicalPlan> {
       Ok(PhysicalPlan::LocalRelation(expressions.clone()))
     },
     LogicalPlan::Project(ref expressions, ref child) => {
-      // TODO: plan an aggregate operator with a single group instead.
-      if expressions.iter().any(|expr| expr.contains_aggregate()) {
-        return Err(
-          Error::SQLAnalysisError("Aggregate functions are not supported yet".to_string())
-        );
-      }
       Ok(PhysicalPlan::Project(expressions.clone(), Rc::new(plan_node(child)?)))
     },
     LogicalPlan::Sort(ref keys, ref child) => {
@@ -87,7 +84,7 @@ mod tests {
   use std::rc::Rc;
   use super::*;
   use crate::sql::catalog::{self, RelationType};
-  use crate::sql::plan::{LogicalPlan, PhysicalPlan};
+  use crate::sql::plan::{AggregateKind, LogicalPlan, PhysicalPlan};
   use crate::sql::plan::dsl::*;
   use crate::sql::types::{Field, Fields, Type};
   use crate::storage::db;
@@ -315,4 +312,24 @@ mod tests {
       assert_eq!(schema.get()[0].name(), "rows_affected");
     });
   }
+
+  #[test]
+  fn test_plan_aggregate() {
+    let child = LogicalPlan::LocalRelation(Rc::new(vec![vec![int(1)]]));
+    let groups = Rc::new(vec![input_ref(0, "k", Type::INT, false)]);
+    let aggregates = Rc::new(vec![agg(AggregateKind::Count, None)]);
+    let logical = LogicalPlan::Aggregate(groups.clone(), aggregates.clone(), Rc::new(child));
+    let (fields, physical) = plan(&logical).unwrap();
+    assert_eq!(
+      physical,
+      PhysicalPlan::Aggregate(
+        groups,
+        aggregates,
+        Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1)]])))
+      )
+    );
+    let names: Vec<String> = fields.get().iter().map(|f| f.name().to_string()).collect();
+    assert_eq!(names, vec!["k".to_string(), "count".to_string()]);
+  }
 }
+

@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::iter::FusedIterator;
 use std::mem::size_of;
@@ -13,7 +15,7 @@ use crate::sql::catalog::{
 };
 use crate::sql::key::{KeyValue, encode_key_part};
 use crate::sql::mem::{MemSize, MemoryPool, Reservation, spill_unimplemented};
-use crate::sql::plan::{Expression, LogicalPlan, PhysicalPlan, SortKey};
+use crate::sql::plan::{AggregateKind, Expression, LogicalPlan, PhysicalPlan, SortKey};
 use crate::sql::trees;
 use crate::sql::row::Row;
 use crate::sql::session::Session;
@@ -34,6 +36,19 @@ enum ExprEvalResult {
   Float(f32),
   Double(f64),
   Text(String),
+}
+
+// Writes `value` into the column at position `idx` of `row`.
+fn set_value(row: &mut Row, idx: usize, value: &ExprEvalResult) {
+  match value {
+    ExprEvalResult::Null => row.set_null(idx, true),
+    ExprEvalResult::Bool(v) => row.set_bool(idx, *v),
+    ExprEvalResult::Int(v) => row.set_i32(idx, *v),
+    ExprEvalResult::BigInt(v) => row.set_i64(idx, *v),
+    ExprEvalResult::Float(v) => row.set_f32(idx, *v),
+    ExprEvalResult::Double(v) => row.set_f64(idx, *v),
+    ExprEvalResult::Text(v) => row.set_str(idx, v),
+  }
 }
 
 // Reads the column at position `idx` of `row` as the given type.
@@ -616,13 +631,7 @@ impl Iterator for RowIter {
             let mut out = Row::new(exprs.len());
             for (i, expr) in exprs.iter().enumerate() {
               match expr_eval(expr, &row) {
-                Ok(ExprEvalResult::Null) => out.set_null(i, true),
-                Ok(ExprEvalResult::Bool(v)) => out.set_bool(i, v),
-                Ok(ExprEvalResult::Int(v)) => out.set_i32(i, v),
-                Ok(ExprEvalResult::BigInt(v)) => out.set_i64(i, v),
-                Ok(ExprEvalResult::Float(v)) => out.set_f32(i, v),
-                Ok(ExprEvalResult::Double(v)) => out.set_f64(i, v),
-                Ok(ExprEvalResult::Text(v)) => out.set_str(i, &v),
+                Ok(value) => set_value(&mut out, i, &value),
                 Err(err) => {
                   *is_stopped = true;
                   return Some(Err(err));
@@ -721,6 +730,321 @@ fn sort_rows(
   // The keys are no longer needed once the order is known.
   let rows: Vec<Row> = entries.into_iter().map(|(_, row)| row).collect();
   reservation.shrink(key_bytes);
+  Ok(RowIter::from_reserved(rows, reservation))
+}
+
+// Orders floating point numbers as ORDER BY does (SQL_SEMANTICS.md section 16.2): NaN is greater
+// than every other value and equal to itself, and -0.0 equals 0.0.
+fn cmp_floats(a: f64, b: f64) -> Ordering {
+  match (a.is_nan(), b.is_nan()) {
+    (true, true) => Ordering::Equal,
+    (true, false) => Ordering::Greater,
+    (false, true) => Ordering::Less,
+    (false, false) => a.partial_cmp(&b).expect("Non-NaN floats are comparable"),
+  }
+}
+
+// Compares two non-NULL values of the same type.
+fn cmp_values(a: &ExprEvalResult, b: &ExprEvalResult) -> Ordering {
+  match (a, b) {
+    (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => l.cmp(r),
+    (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => l.cmp(r),
+    (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => l.cmp(r),
+    (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => cmp_floats(*l as f64, *r as f64),
+    (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => cmp_floats(*l, *r),
+    // Strings compare by their UTF-8 bytes.
+    (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => l.as_bytes().cmp(r.as_bytes()),
+    (l, r) => unreachable!("Aggregate: unexpected type combination {:?} and {:?}", l, r),
+  }
+}
+
+// Heap memory held by a value, on top of the size of the value itself.
+fn value_heap_size(value: &ExprEvalResult) -> usize {
+  match value {
+    ExprEvalResult::Text(v) => v.capacity(),
+    _ => 0,
+  }
+}
+
+// The running state of one aggregate function for one group (SQL_SEMANTICS.md section 17.4).
+// NULL arguments are ignored by every function.
+#[derive(Debug)]
+enum Accumulator {
+  Count(i64),
+  // The sum of INT and BIGINT values, which is a BIGINT.
+  SumBigInt { sum: i64, seen: bool },
+  SumFloat { sum: f32, seen: bool },
+  SumDouble { sum: f64, seen: bool },
+  // The argument has type NULL, so there is never a value to add.
+  SumNull,
+  Avg { sum: f64, count: i64 },
+  Extreme { is_max: bool, value: Option<ExprEvalResult> },
+}
+
+impl Accumulator {
+  // Creates the state for `kind` applied to an argument of `arg_type`, None for COUNT(*).
+  fn new(kind: AggregateKind, arg_type: Option<&Type>) -> Self {
+    match kind {
+      AggregateKind::Count => Accumulator::Count(0),
+      AggregateKind::Sum => match arg_type {
+        Some(Type::INT) | Some(Type::BIGINT) => Accumulator::SumBigInt { sum: 0, seen: false },
+        Some(Type::FLOAT) => Accumulator::SumFloat { sum: 0.0, seen: false },
+        Some(Type::DOUBLE) => Accumulator::SumDouble { sum: 0.0, seen: false },
+        Some(Type::NULL) => Accumulator::SumNull,
+        other => unreachable!("Aggregate: SUM of {:?} should be rejected by analysis", other),
+      },
+      AggregateKind::Avg => Accumulator::Avg { sum: 0.0, count: 0 },
+      AggregateKind::Min => Accumulator::Extreme { is_max: false, value: None },
+      AggregateKind::Max => Accumulator::Extreme { is_max: true, value: None },
+    }
+  }
+
+  // Adds a value of the group. Returns the change in the heap memory held by the state.
+  fn update(&mut self, value: &ExprEvalResult) -> Res<isize> {
+    if *value == ExprEvalResult::Null {
+      return Ok(0);
+    }
+
+    match (self, value) {
+      (Accumulator::Count(count), _) => *count += 1,
+      (Accumulator::SumBigInt { sum, seen }, ExprEvalResult::Int(v)) => {
+        *sum = add_to_bigint_sum(*sum, *v as i64)?;
+        *seen = true;
+      },
+      (Accumulator::SumBigInt { sum, seen }, ExprEvalResult::BigInt(v)) => {
+        *sum = add_to_bigint_sum(*sum, *v)?;
+        *seen = true;
+      },
+      (Accumulator::SumFloat { sum, seen }, ExprEvalResult::Float(v)) => {
+        *sum += *v;
+        *seen = true;
+      },
+      (Accumulator::SumDouble { sum, seen }, ExprEvalResult::Double(v)) => {
+        *sum += *v;
+        *seen = true;
+      },
+      (Accumulator::Avg { sum, count }, ExprEvalResult::Int(v)) => {
+        *sum += *v as f64;
+        *count += 1;
+      },
+      (Accumulator::Avg { sum, count }, ExprEvalResult::BigInt(v)) => {
+        *sum += *v as f64;
+        *count += 1;
+      },
+      (Accumulator::Avg { sum, count }, ExprEvalResult::Float(v)) => {
+        *sum += *v as f64;
+        *count += 1;
+      },
+      (Accumulator::Avg { sum, count }, ExprEvalResult::Double(v)) => {
+        *sum += *v;
+        *count += 1;
+      },
+      (Accumulator::Extreme { is_max, value: current }, new) => {
+        let replace = match current {
+          None => true,
+          Some(current) => {
+            let ordering = cmp_values(new, current);
+            if *is_max {
+              ordering == Ordering::Greater
+            } else {
+              ordering == Ordering::Less
+            }
+          },
+        };
+        if replace {
+          let delta = value_heap_size(new) as isize
+            - current.as_ref().map(value_heap_size).unwrap_or(0) as isize;
+          *current = Some(clone_value(new));
+          return Ok(delta);
+        }
+      },
+      (acc, value) => unreachable!("Aggregate: unexpected value {:?} for {:?}", value, acc),
+    }
+    Ok(0)
+  }
+
+  // Returns the result for the values added so far.
+  fn finish(&self) -> ExprEvalResult {
+    match self {
+      Accumulator::Count(count) => ExprEvalResult::BigInt(*count),
+      Accumulator::SumBigInt { sum, seen } => {
+        if *seen {
+          ExprEvalResult::BigInt(*sum)
+        } else {
+          ExprEvalResult::Null
+        }
+      },
+      Accumulator::SumFloat { sum, seen } => {
+        if *seen {
+          ExprEvalResult::Float(*sum)
+        } else {
+          ExprEvalResult::Null
+        }
+      },
+      Accumulator::SumDouble { sum, seen } => {
+        if *seen {
+          ExprEvalResult::Double(*sum)
+        } else {
+          ExprEvalResult::Null
+        }
+      },
+      Accumulator::SumNull => ExprEvalResult::Null,
+      Accumulator::Avg { sum, count } => {
+        if *count > 0 {
+          ExprEvalResult::Double(*sum / *count as f64)
+        } else {
+          ExprEvalResult::Null
+        }
+      },
+      Accumulator::Extreme { value, .. } => match value {
+        Some(value) => clone_value(value),
+        None => ExprEvalResult::Null,
+      },
+    }
+  }
+}
+
+fn add_to_bigint_sum(sum: i64, value: i64) -> Res<i64> {
+  sum.checked_add(value).ok_or_else(|| {
+    Error::SQLExecutionError(format!("BigInt (SUM {} + {}) out of range", sum, value))
+  })
+}
+
+// ExprEvalResult does not implement Clone on purpose, values are normally moved.
+fn clone_value(value: &ExprEvalResult) -> ExprEvalResult {
+  match value {
+    ExprEvalResult::Null => ExprEvalResult::Null,
+    ExprEvalResult::Bool(v) => ExprEvalResult::Bool(*v),
+    ExprEvalResult::Int(v) => ExprEvalResult::Int(*v),
+    ExprEvalResult::BigInt(v) => ExprEvalResult::BigInt(*v),
+    ExprEvalResult::Float(v) => ExprEvalResult::Float(*v),
+    ExprEvalResult::Double(v) => ExprEvalResult::Double(*v),
+    ExprEvalResult::Text(v) => ExprEvalResult::Text(v.clone()),
+  }
+}
+
+// One group of an aggregation.
+struct Group {
+  values: Vec<ExprEvalResult>,
+  accumulators: Vec<Accumulator>,
+}
+
+// Drains `child`, groups its rows by the values of `groups`, and returns one row per group: the
+// grouping values followed by the aggregate results. Without grouping expressions all rows form
+// one group, which exists even if there are no rows (SQL_SEMANTICS.md section 17.5).
+// This is a blocking operator: the state of every group is held in memory and charged to the
+// memory pool. Groups are returned in the order in which they first appear.
+fn aggregate_rows(
+  pool: &Rc<MemoryPool>,
+  groups: &[Expression],
+  aggregates: &[Expression],
+  child: RowIter,
+) -> Res<RowIter> {
+  let mut reservation = pool.reservation("Aggregate");
+
+  // Every aggregate is a function over an optional argument, COUNT(*) has none.
+  let mut functions: Vec<(AggregateKind, Option<&Expression>, Option<Type>)> = Vec::new();
+  for aggregate in aggregates {
+    match aggregate {
+      Expression::AggregateFunction(kind, arg) => {
+        let arg = arg.as_ref().map(|arg| arg.as_ref());
+        let arg_type = match arg {
+          Some(arg) => Some(arg.data_type()?),
+          None => None,
+        };
+        functions.push((*kind, arg, arg_type));
+      },
+      other => unreachable!("Aggregate: {:?} is not an aggregate function", other),
+    }
+  }
+
+  let new_group = |values: Vec<ExprEvalResult>| Group {
+    values,
+    accumulators: functions
+      .iter()
+      .map(|(kind, _, arg_type)| Accumulator::new(*kind, arg_type.as_ref()))
+      .collect(),
+  };
+  let group_cost = |group: &Group, key_bytes: usize| {
+    size_of::<Group>()
+      + group.values.iter().map(|v| size_of::<ExprEvalResult>() + value_heap_size(v)).sum::<usize>()
+      + group.accumulators.len() * size_of::<Accumulator>()
+      // The encoded key and its entry in the lookup table.
+      + key_bytes + size_of::<Vec<u8>>() + size_of::<usize>()
+  };
+
+  let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+  let mut states: Vec<Group> = Vec::new();
+
+  for result in child {
+    let row = result?;
+
+    // Equal values have equal keys, NULLs are equal to each other.
+    let mut key = Vec::new();
+    let mut values = Vec::with_capacity(groups.len());
+    for expr in groups {
+      let value = expr_eval(expr, &row)?;
+      encode_key_part(&mut key, key_value(&value), true, false);
+      values.push(value);
+    }
+
+    let position = match index.get(&key) {
+      Some(position) => *position,
+      None => {
+        let group = new_group(values);
+        let cost = group_cost(&group, key.capacity());
+        if !reservation.try_grow(cost) {
+          // TODO: write the groups out and merge them, or aggregate partitions one at a time.
+          spill_unimplemented("Aggregate", cost, pool);
+        }
+        states.push(group);
+        index.insert(key, states.len() - 1);
+        states.len() - 1
+      },
+    };
+
+    for ((_, arg, _), accumulator) in functions.iter().zip(states[position].accumulators.iter_mut())
+    {
+      let value = match arg {
+        Some(arg) => expr_eval(arg, &row)?,
+        // COUNT(*) counts every row.
+        None => ExprEvalResult::Bool(true),
+      };
+      let delta = accumulator.update(&value)?;
+      if delta > 0 {
+        if !reservation.try_grow(delta as usize) {
+          spill_unimplemented("Aggregate", delta as usize, pool);
+        }
+      } else if delta < 0 {
+        reservation.shrink((-delta) as usize);
+      }
+    }
+  }
+
+  if groups.is_empty() && states.is_empty() {
+    states.push(new_group(Vec::new()));
+  }
+
+  let mut rows = Vec::with_capacity(states.len());
+  for group in &states {
+    let mut out = Row::new(groups.len() + aggregates.len());
+    for (i, value) in group.values.iter().enumerate() {
+      set_value(&mut out, i, value);
+    }
+    for (i, accumulator) in group.accumulators.iter().enumerate() {
+      set_value(&mut out, groups.len() + i, &accumulator.finish());
+    }
+    rows.push(out);
+  }
+
+  // The groups are no longer needed, the output rows take their place.
+  drop(states);
+  drop(index);
+  reservation.clear();
+  let cost = rows.mem_size();
+  if !reservation.try_grow(cost) {
+    spill_unimplemented("Aggregate", cost, pool);
+  }
   Ok(RowIter::from_reserved(rows, reservation))
 }
 
@@ -944,6 +1268,10 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
       let child_iter = execute(session, txn, child)?;
       sort_rows(session.memory_pool(), keys, child_iter)
     },
+    PhysicalPlan::Aggregate(ref groups, ref aggregates, ref child) => {
+      let child_iter = execute(session, txn, child)?;
+      aggregate_rows(session.memory_pool(), groups, aggregates, child_iter)
+    },
     PhysicalPlan::SeqScan(ref _schema_info, ref table_info) => {
       match table_info.relation_type() {
         RelationType::SYSTEM_VIEW => scan_system_view(session, txn, table_info.relation_name()),
@@ -962,7 +1290,9 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
 #[cfg(test)]
 mod tests {
   use std::rc::Rc;
-  use super::{ExprEvalResult, RowIter, execute, expr_eval, sort_rows};
+  use super::{
+    Accumulator, ExprEvalResult, RowIter, aggregate_rows, cmp_floats, execute, expr_eval, sort_rows,
+  };
   use crate::common::error::Error;
   use crate::sql::mem::{MemSize, MemoryPool};
   use crate::sql::catalog::{
@@ -974,7 +1304,7 @@ mod tests {
     INFORMATION_SCHEMA_RELATIONS,
     INFORMATION_SCHEMA_SCHEMATA,
   };
-  use crate::sql::plan::{Expression, PhysicalPlan, dsl::*};
+  use crate::sql::plan::{AggregateKind, Expression, PhysicalPlan, dsl::*};
   use crate::sql::row::Row;
   use crate::sql::session::Session;
   use crate::sql::types::{Field, Fields, Type};
@@ -2064,4 +2394,474 @@ mod tests {
     assert!(names.contains(&(INFORMATION_SCHEMA, INFORMATION_SCHEMA_RELATIONS)));
     assert!(names.contains(&("default", "t")));
   }
+
+  //============
+  // Aggregates
+  //============
+
+  fn update_all(acc: &mut Accumulator, values: Vec<ExprEvalResult>) {
+    for value in values {
+      acc.update(&value).unwrap();
+    }
+  }
+
+  fn text(value: &str) -> ExprEvalResult {
+    ExprEvalResult::Text(value.to_string())
+  }
+
+  #[test]
+  fn test_accumulator_count_ignores_nulls() {
+    let mut acc = Accumulator::new(AggregateKind::Count, Some(&Type::INT));
+    assert_eq!(acc.finish(), ExprEvalResult::BigInt(0));
+    update_all(
+      &mut acc,
+      vec![ExprEvalResult::Int(1), ExprEvalResult::Null, ExprEvalResult::Int(1)]
+    );
+    assert_eq!(acc.finish(), ExprEvalResult::BigInt(2));
+    // COUNT(*) is given a non-NULL value for every row.
+    let mut acc = Accumulator::new(AggregateKind::Count, None);
+    for _ in 0..3 {
+      acc.update(&ExprEvalResult::Bool(true)).unwrap();
+    }
+    assert_eq!(acc.finish(), ExprEvalResult::BigInt(3));
+  }
+
+  #[test]
+  fn test_accumulator_count_of_every_type() {
+    for (tpe, value) in [
+      (Type::BOOL, ExprEvalResult::Bool(false)),
+      (Type::INT, ExprEvalResult::Int(0)),
+      (Type::BIGINT, ExprEvalResult::BigInt(0)),
+      (Type::FLOAT, ExprEvalResult::Float(0.0)),
+      (Type::DOUBLE, ExprEvalResult::Double(0.0)),
+      (Type::TEXT, text("")),
+    ] {
+      let mut acc = Accumulator::new(AggregateKind::Count, Some(&tpe));
+      acc.update(&value).unwrap();
+      acc.update(&ExprEvalResult::Null).unwrap();
+      assert_eq!(acc.finish(), ExprEvalResult::BigInt(1), "{}", tpe);
+    }
+  }
+
+  #[test]
+  fn test_accumulator_sum_of_integers_is_bigint() {
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::INT));
+    assert_eq!(acc.finish(), ExprEvalResult::Null);
+    update_all(&mut acc, vec![
+      ExprEvalResult::Int(i32::MAX), ExprEvalResult::Null, ExprEvalResult::Int(i32::MAX),
+    ]);
+    assert_eq!(acc.finish(), ExprEvalResult::BigInt(2 * i32::MAX as i64));
+
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::BIGINT));
+    update_all(&mut acc, vec![ExprEvalResult::BigInt(-5), ExprEvalResult::BigInt(2)]);
+    assert_eq!(acc.finish(), ExprEvalResult::BigInt(-3));
+    // The sum of values that add up to zero is 0, not NULL.
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::INT));
+    update_all(&mut acc, vec![ExprEvalResult::Int(1), ExprEvalResult::Int(-1)]);
+    assert_eq!(acc.finish(), ExprEvalResult::BigInt(0));
+  }
+
+  #[test]
+  fn test_accumulator_sum_overflow() {
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::BIGINT));
+    acc.update(&ExprEvalResult::BigInt(i64::MAX)).unwrap();
+    let err = acc.update(&ExprEvalResult::BigInt(1)).unwrap_err();
+    assert_eq!(
+      err,
+      Error::SQLExecutionError("BigInt (SUM 9223372036854775807 + 1) out of range".to_string())
+    );
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::BIGINT));
+    acc.update(&ExprEvalResult::BigInt(i64::MIN)).unwrap();
+    assert!(acc.update(&ExprEvalResult::BigInt(-1)).is_err());
+  }
+
+  #[test]
+  fn test_accumulator_sum_of_floating_point_keeps_the_type() {
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::FLOAT));
+    update_all(&mut acc, vec![ExprEvalResult::Float(0.5), ExprEvalResult::Float(0.25)]);
+    assert_eq!(acc.finish(), ExprEvalResult::Float(0.75));
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::DOUBLE));
+    update_all(&mut acc, vec![ExprEvalResult::Double(0.5), ExprEvalResult::Null]);
+    assert_eq!(acc.finish(), ExprEvalResult::Double(0.5));
+    // NaN and infinity are values like the others.
+    update_all(&mut acc, vec![ExprEvalResult::Double(f64::NAN)]);
+    match acc.finish() {
+      ExprEvalResult::Double(v) => assert!(v.is_nan()),
+      other => panic!("expected Double, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_accumulator_sum_of_null_type() {
+    let mut acc = Accumulator::new(AggregateKind::Sum, Some(&Type::NULL));
+    update_all(&mut acc, vec![ExprEvalResult::Null, ExprEvalResult::Null]);
+    assert_eq!(acc.finish(), ExprEvalResult::Null);
+  }
+
+  #[test]
+  fn test_accumulator_avg() {
+    let mut acc = Accumulator::new(AggregateKind::Avg, Some(&Type::INT));
+    assert_eq!(acc.finish(), ExprEvalResult::Null);
+    update_all(&mut acc, vec![
+      ExprEvalResult::Int(1), ExprEvalResult::Null, ExprEvalResult::Int(2),
+    ]);
+    assert_eq!(acc.finish(), ExprEvalResult::Double(1.5));
+    for (tpe, values) in [
+      (Type::BIGINT, vec![ExprEvalResult::BigInt(1), ExprEvalResult::BigInt(4)]),
+      (Type::FLOAT, vec![ExprEvalResult::Float(1.0), ExprEvalResult::Float(4.0)]),
+      (Type::DOUBLE, vec![ExprEvalResult::Double(1.0), ExprEvalResult::Double(4.0)]),
+    ] {
+      let mut acc = Accumulator::new(AggregateKind::Avg, Some(&tpe));
+      update_all(&mut acc, values);
+      assert_eq!(acc.finish(), ExprEvalResult::Double(2.5), "{}", tpe);
+    }
+    // The sum of integers is not limited to the range of BIGINT.
+    let mut acc = Accumulator::new(AggregateKind::Avg, Some(&Type::BIGINT));
+    update_all(&mut acc, vec![ExprEvalResult::BigInt(i64::MAX), ExprEvalResult::BigInt(i64::MAX)]);
+    assert_eq!(acc.finish(), ExprEvalResult::Double(i64::MAX as f64));
+  }
+
+  #[test]
+  fn test_accumulator_min_max() {
+    let min = |tpe: Type, values: Vec<ExprEvalResult>| {
+      let mut acc = Accumulator::new(AggregateKind::Min, Some(&tpe));
+      update_all(&mut acc, values);
+      acc.finish()
+    };
+    let max = |tpe: Type, values: Vec<ExprEvalResult>| {
+      let mut acc = Accumulator::new(AggregateKind::Max, Some(&tpe));
+      update_all(&mut acc, values);
+      acc.finish()
+    };
+    let ints = || vec![ExprEvalResult::Int(2), ExprEvalResult::Null, ExprEvalResult::Int(-1)];
+    assert_eq!(min(Type::INT, ints()), ExprEvalResult::Int(-1));
+    assert_eq!(max(Type::INT, ints()), ExprEvalResult::Int(2));
+    assert_eq!(min(Type::INT, vec![]), ExprEvalResult::Null);
+    assert_eq!(max(Type::INT, vec![ExprEvalResult::Null]), ExprEvalResult::Null);
+
+    let bools = || vec![ExprEvalResult::Bool(true), ExprEvalResult::Bool(false)];
+    assert_eq!(min(Type::BOOL, bools()), ExprEvalResult::Bool(false));
+    assert_eq!(max(Type::BOOL, bools()), ExprEvalResult::Bool(true));
+
+    let bigints = || vec![ExprEvalResult::BigInt(i64::MIN), ExprEvalResult::BigInt(i64::MAX)];
+    assert_eq!(min(Type::BIGINT, bigints()), ExprEvalResult::BigInt(i64::MIN));
+    assert_eq!(max(Type::BIGINT, bigints()), ExprEvalResult::BigInt(i64::MAX));
+
+    let floats = || vec![ExprEvalResult::Float(1.5), ExprEvalResult::Float(-2.5)];
+    assert_eq!(min(Type::FLOAT, floats()), ExprEvalResult::Float(-2.5));
+    assert_eq!(max(Type::FLOAT, floats()), ExprEvalResult::Float(1.5));
+
+    let doubles = || vec![ExprEvalResult::Double(1.5), ExprEvalResult::Double(-2.5)];
+    assert_eq!(min(Type::DOUBLE, doubles()), ExprEvalResult::Double(-2.5));
+    assert_eq!(max(Type::DOUBLE, doubles()), ExprEvalResult::Double(1.5));
+
+    // Strings are compared by their bytes.
+    let texts = || vec![text("b"), text("B"), text(""), text("é"), text("ab")];
+    assert_eq!(min(Type::TEXT, texts()), text(""));
+    assert_eq!(max(Type::TEXT, texts()), text("é"));
+  }
+
+  #[test]
+  fn test_accumulator_min_max_nan_is_the_greatest() {
+    // The order in which the values arrive does not matter.
+    let doubles = |nan_first: bool| {
+      let (nan, one) = (ExprEvalResult::Double(f64::NAN), ExprEvalResult::Double(1.0));
+      if nan_first { vec![nan, one] } else { vec![one, nan] }
+    };
+    let floats = |nan_first: bool| {
+      let (nan, one) = (ExprEvalResult::Float(f32::NAN), ExprEvalResult::Float(1.0));
+      if nan_first { vec![nan, one] } else { vec![one, nan] }
+    };
+
+    for nan_first in [true, false] {
+      let mut acc = Accumulator::new(AggregateKind::Max, Some(&Type::DOUBLE));
+      update_all(&mut acc, doubles(nan_first));
+      assert!(matches!(acc.finish(), ExprEvalResult::Double(v) if v.is_nan()));
+      let mut acc = Accumulator::new(AggregateKind::Min, Some(&Type::DOUBLE));
+      update_all(&mut acc, doubles(nan_first));
+      assert_eq!(acc.finish(), ExprEvalResult::Double(1.0));
+
+      let mut acc = Accumulator::new(AggregateKind::Max, Some(&Type::FLOAT));
+      update_all(&mut acc, floats(nan_first));
+      assert!(matches!(acc.finish(), ExprEvalResult::Float(v) if v.is_nan()));
+      let mut acc = Accumulator::new(AggregateKind::Min, Some(&Type::FLOAT));
+      update_all(&mut acc, floats(nan_first));
+      assert_eq!(acc.finish(), ExprEvalResult::Float(1.0));
+    }
+  }
+
+  #[test]
+  fn test_cmp_floats() {
+    use std::cmp::Ordering;
+    assert_eq!(cmp_floats(1.0, 2.0), Ordering::Less);
+    assert_eq!(cmp_floats(2.0, 1.0), Ordering::Greater);
+    assert_eq!(cmp_floats(1.0, 1.0), Ordering::Equal);
+    assert_eq!(cmp_floats(0.0, -0.0), Ordering::Equal);
+    assert_eq!(cmp_floats(f64::NAN, f64::NAN), Ordering::Equal);
+    assert_eq!(cmp_floats(f64::NAN, f64::INFINITY), Ordering::Greater);
+    assert_eq!(cmp_floats(f64::NEG_INFINITY, f64::NAN), Ordering::Less);
+    assert_eq!(cmp_floats(f64::NEG_INFINITY, f64::INFINITY), Ordering::Less);
+  }
+
+  #[test]
+  fn test_accumulator_min_max_text_reports_memory_change() {
+    let mut acc = Accumulator::new(AggregateKind::Max, Some(&Type::TEXT));
+    let first = acc.update(&text("abc")).unwrap();
+    assert!(first >= 3);
+    // A value that does not replace the maximum holds nothing.
+    assert_eq!(acc.update(&text("abb")).unwrap(), 0);
+    // A longer string replaces it, the difference is reported.
+    let delta = acc.update(&text("abcdefghij")).unwrap();
+    assert!(delta > 0);
+    // A shorter string that replaces a longer maximum releases memory.
+    let mut acc = Accumulator::new(AggregateKind::Min, Some(&Type::TEXT));
+    acc.update(&text("zzzzzzzzzz")).unwrap();
+    assert!(acc.update(&text("a")).unwrap() < 0);
+    // Numbers hold no heap memory.
+    let mut acc = Accumulator::new(AggregateKind::Max, Some(&Type::INT));
+    assert_eq!(acc.update(&ExprEvalResult::Int(1)).unwrap(), 0);
+  }
+
+  // Rows (k, v) of nullable INT columns.
+  fn kv(k: Option<i32>, v: Option<i32>) -> Row {
+    let mut row = Row::new(2);
+    match k {
+      Some(k) => row.set_i32(0, k),
+      None => row.set_null(0, true),
+    }
+    match v {
+      Some(v) => row.set_i32(1, v),
+      None => row.set_null(1, true),
+    }
+    row
+  }
+
+  fn k_ref() -> Expression {
+    input_ref(0, "k", Type::INT, true)
+  }
+
+  fn v_ref() -> Expression {
+    input_ref(1, "v", Type::INT, true)
+  }
+
+  fn count_star() -> Expression {
+    agg(AggregateKind::Count, None)
+  }
+
+  fn aggregated(
+    groups: Vec<Expression>,
+    aggregates: Vec<Expression>,
+    rows: Vec<Row>,
+  ) -> Vec<Row> {
+    let pool = MemoryPool::new(usize::MAX);
+    collect_rows(aggregate_rows(&pool, &groups, &aggregates, vec_iter(rows)).unwrap())
+  }
+
+  #[test]
+  fn test_aggregate_rows_groups_in_first_seen_order() {
+    let rows = aggregated(
+      vec![k_ref()],
+      vec![count_star(), agg(AggregateKind::Sum, Some(v_ref()))],
+      vec![
+        kv(Some(2), Some(10)), kv(Some(1), Some(1)), kv(Some(2), Some(20)),
+        kv(Some(3), None), kv(Some(1), Some(2)),
+      ],
+    );
+    let out: Vec<(i32, i64, Option<i64>)> = rows.iter().map(|r| {
+      (r.get_i32(0), r.get_i64(1), if r.is_null(2) { None } else { Some(r.get_i64(2)) })
+    }).collect();
+    assert_eq!(out, vec![(2, 2, Some(30)), (1, 2, Some(3)), (3, 1, None)]);
+  }
+
+  #[test]
+  fn test_aggregate_rows_null_is_a_group() {
+    let rows = aggregated(
+      vec![k_ref()],
+      vec![count_star()],
+      vec![kv(None, Some(1)), kv(Some(0), Some(1)), kv(None, Some(2)), kv(None, None)],
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].is_null(0));
+    assert_eq!(rows[0].get_i64(1), 3);
+    assert_eq!(rows[1].get_i32(0), 0);
+    assert_eq!(rows[1].get_i64(1), 1);
+  }
+
+  #[test]
+  fn test_aggregate_rows_without_groups_is_one_group() {
+    let rows = aggregated(
+      vec![],
+      vec![count_star(), agg(AggregateKind::Max, Some(v_ref()))],
+      vec![kv(Some(1), Some(5)), kv(Some(2), Some(7)), kv(Some(3), None)],
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].num_fields(), 2);
+    assert_eq!(rows[0].get_i64(0), 3);
+    assert_eq!(rows[0].get_i32(1), 7);
+  }
+
+  #[test]
+  fn test_aggregate_rows_empty_input() {
+    // Without grouping expressions there is still one group.
+    let rows = aggregated(
+      vec![],
+      vec![
+        count_star(),
+        agg(AggregateKind::Sum, Some(v_ref())),
+        agg(AggregateKind::Avg, Some(v_ref())),
+      ],
+      vec![],
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get_i64(0), 0);
+    assert!(rows[0].is_null(1));
+    assert!(rows[0].is_null(2));
+    // With them there is none.
+    assert!(aggregated(vec![k_ref()], vec![count_star()], vec![]).is_empty());
+  }
+
+  #[test]
+  fn test_aggregate_rows_grouping_expression() {
+    // Group by k % 2 is not available, use k + k: 1 and 1 are one group, 2 is another.
+    let rows = aggregated(
+      vec![add(k_ref(), k_ref())],
+      vec![count_star()],
+      vec![kv(Some(1), None), kv(Some(2), None), kv(Some(1), None)],
+    );
+    let out: Vec<(i32, i64)> = rows.iter().map(|r| (r.get_i32(0), r.get_i64(1))).collect();
+    assert_eq!(out, vec![(2, 2), (4, 1)]);
+  }
+
+  #[test]
+  fn test_aggregate_rows_without_aggregates_returns_distinct_groups() {
+    let rows = aggregated(
+      vec![k_ref()],
+      vec![],
+      vec![kv(Some(1), None), kv(Some(1), None), kv(Some(2), None), kv(None, None)],
+    );
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].num_fields(), 1);
+  }
+
+  #[test]
+  fn test_aggregate_rows_error_in_argument() {
+    let pool = MemoryPool::new(usize::MAX);
+    let aggregates = vec![agg(AggregateKind::Sum, Some(divide(int(1), int(0))))];
+    let err = aggregate_rows(&pool, &[], &aggregates, vec_iter(vec![kv(Some(1), None)]))
+      .err().unwrap();
+    assert_eq!(err, Error::SQLExecutionError("Division by zero".to_string()));
+    // A failed aggregation leaves nothing charged.
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_aggregate_rows_error_in_grouping_expression() {
+    let pool = MemoryPool::new(usize::MAX);
+    let groups = vec![divide(int(1), int(0))];
+    let err = aggregate_rows(&pool, &groups, &[], vec_iter(vec![kv(Some(1), None)]))
+      .err().unwrap();
+    assert_eq!(err, Error::SQLExecutionError("Division by zero".to_string()));
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_aggregate_rows_sum_overflow_is_an_error() {
+    let pool = MemoryPool::new(usize::MAX);
+    let mut row = Row::new(1);
+    row.set_i64(0, i64::MAX);
+    let mut other = Row::new(1);
+    other.set_i64(0, 1);
+    let aggregates = vec![agg(AggregateKind::Sum, Some(input_ref(0, "l", Type::BIGINT, false)))];
+    let err = aggregate_rows(&pool, &[], &aggregates, vec_iter(vec![row, other])).err().unwrap();
+    assert!(err.to_string().contains("out of range"), "{}", err);
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_aggregate_rows_propagates_child_error() {
+    let pool = MemoryPool::new(usize::MAX);
+    assert!(aggregate_rows(&pool, &[k_ref()], &[count_star()], error_iter()).is_err());
+    assert_eq!(pool.used(), 0);
+  }
+
+  #[test]
+  fn test_aggregate_rows_memory_is_charged_and_released() {
+    let pool = MemoryPool::new(usize::MAX);
+    let rows = (0..100).map(|i| kv(Some(i), Some(i))).collect();
+    let mut iter = aggregate_rows(&pool, &[k_ref()], &[count_star()], vec_iter(rows)).unwrap();
+    // The 100 output rows stay charged, the state of the groups is gone.
+    let held = pool.used();
+    assert!(held > 0);
+    iter.next().unwrap().unwrap();
+    assert!(pool.used() < held);
+    drop(iter);
+    assert_eq!(pool.used(), 0);
+    assert!(pool.peak() >= held, "the groups were charged while aggregating");
+  }
+
+  #[test]
+  fn test_aggregate_rows_memory_grows_with_the_number_of_groups() {
+    let used = |groups: i32| {
+      let pool = MemoryPool::new(usize::MAX);
+      let rows = (0..groups).map(|i| kv(Some(i), None)).collect();
+      let iter = aggregate_rows(&pool, &[k_ref()], &[count_star()], vec_iter(rows)).unwrap();
+      let _ = &iter;
+      pool.peak()
+    };
+    // The same number of rows with one group is much smaller than with a group per row.
+    let one_group = {
+      let pool = MemoryPool::new(usize::MAX);
+      let rows = (0..200).map(|_| kv(Some(1), None)).collect();
+      let _ = aggregate_rows(&pool, &[k_ref()], &[count_star()], vec_iter(rows)).unwrap();
+      pool.peak()
+    };
+    assert!(used(200) > used(100));
+    assert!(used(200) > one_group);
+  }
+
+  #[test]
+  #[should_panic(expected = "Spill to disk is not implemented: Aggregate needed")]
+  fn test_aggregate_rows_exceeding_the_pool_aborts() {
+    let rows: Vec<Row> = (0..50).map(|i| kv(Some(i), None)).collect();
+    // Enough for a few groups, not for fifty.
+    let pool = MemoryPool::new(1024);
+    let _ = aggregate_rows(&pool, &[k_ref()], &[count_star()], vec_iter(rows));
+  }
+
+  #[test]
+  fn test_aggregate_rows_many_rows_one_group_fit_in_a_small_pool() {
+    // Many rows of one group need the memory of one group: the rows are not kept.
+    let pool = MemoryPool::new(4096);
+    let rows = (0..10_000).map(|_| Row::new(2)).map(|mut row| {
+      row.set_i32(0, 1);
+      row.set_i32(1, 2);
+      row
+    });
+    let child = RowIter::from_vec(&MemoryPool::new(usize::MAX), "test", rows.collect()).unwrap();
+    let out = collect_rows(aggregate_rows(&pool, &[k_ref()], &[count_star()], child).unwrap());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].get_i64(1), 10_000);
+  }
+
+  #[test]
+  fn test_exec_aggregate_plan() {
+    let mut dbc = init_db();
+    let rows = dbc.with_txn(false, |txn| {
+      let plan = PhysicalPlan::Aggregate(
+        Rc::new(vec![input_ref(0, "x", Type::INT, false)]),
+        Rc::new(vec![
+          count_star(),
+          agg(AggregateKind::Sum, Some(input_ref(0, "x", Type::INT, false))),
+        ]),
+        Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![
+          vec![int(2)], vec![int(3)], vec![int(2)],
+        ]))),
+      );
+      collect_rows(execute(&Session::builder().build(), &txn, &plan).unwrap())
+    });
+    let out: Vec<(i32, i64, i64)> =
+      rows.iter().map(|r| (r.get_i32(0), r.get_i64(1), r.get_i64(2))).collect();
+    assert_eq!(out, vec![(2, 2, 4), (3, 1, 3)]);
+  }
 }
+

@@ -476,11 +476,11 @@ SELECT select_list FROM ... [WHERE ...] [GROUP BY expr [, ...]] [HAVING conditio
   [ORDER BY ...] [LIMIT n]
 ```
 
-Aggregate functions: `COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `AVG(expr)`, `MIN(expr)`, `MAX(expr)`. Function names are case-insensitive. `DISTINCT` inside an aggregate is not supported. A query is an *aggregate query* if it has a `GROUP BY` or a `HAVING` clause, or if its select list contains an aggregate function.
+Aggregate functions: `COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `AVG(expr)`, `MIN(expr)`, `MAX(expr)`. Function names are case-insensitive. Every function takes exactly one argument, and `*` is only accepted as the argument of `COUNT`: `SUM(*)` and `COUNT(t.*)` are errors. `DISTINCT` inside an aggregate is not supported. A query is an *aggregate query* if it has a `GROUP BY` or a `HAVING` clause, or if its select list contains an aggregate function.
 
 ### 17.2 Groups
 
-The rows that pass `WHERE` are divided into groups of rows that have equal values for all grouping expressions, and the query returns one row per group. Values are equal for grouping purposes if they are equal in the sense of `=`, except that NULLs are equal to each other and NaNs are equal to each other (Section 8.6); `0.0` and `-0.0` are equal. Without a `GROUP BY`, all rows form a single group.
+The rows that pass `WHERE` are divided into groups of rows that have equal values for all grouping expressions, and the query returns one row per group. Values are equal for grouping purposes if they are equal in the sense of `=`, except that NULLs are equal to each other and NaNs are equal to each other (Section 8.6); `0.0` and `-0.0` are equal. Without a `GROUP BY`, all rows form a single group. The order of the groups is not defined; use `ORDER BY` to sort them.
 
 A grouping expression is an expression over the columns of the `FROM` clause. A bare integer literal `n` refers to the `n`-th expression of the select list, which must not contain an aggregate function. Select aliases are not allowed in `GROUP BY`. Aggregate functions are not allowed in `GROUP BY` or in `WHERE`.
 
@@ -509,18 +509,19 @@ All aggregate functions ignore NULL argument values.
 | `MAX(e)` | numeric, `TEXT`, `BOOL` | the type of `e` | The largest non-NULL value. |
 
 - `COUNT` is never NULL. All other aggregates return NULL if the group has no non-NULL values.
-- Integer `SUM` overflow is a runtime error, as for `+` (Section 8.4). `AVG` over integers is computed in `DOUBLE`.
+- Integer `SUM` overflow is a runtime error, as for `+` (Section 8.4): the sum is a `BIGINT`, so a sum of `INT` values overflows only after 2^32 maximal values. `FLOAT` and `DOUBLE` sums are computed in the type of the argument and do not fail on overflow, as for `+`.
+- `AVG` is computed in `DOUBLE`: the values are converted to `DOUBLE` and added, so `AVG` of `BIGINT` values larger than 2^53 is not exact.
 - `MIN` and `MAX` order values as `ORDER BY` does (Section 16.2): `FALSE < TRUE`, text by UTF-8 bytes, and NaN greater than every other number, so `MAX` of a group that contains a NaN is NaN.
-- A `NULL` literal argument has type `NULL`: `COUNT` of it is 0, and the other functions return NULL.
+- A `NULL` literal argument has type `NULL`: `COUNT` of it is 0, and the other functions return NULL, with the type `NULL` for `SUM`, `MIN` and `MAX`.
 - `SUM` and `AVG` of a non-numeric argument, and `MIN` and `MAX` of a type that cannot be ordered, are analysis errors.
 
 ### 17.5 Empty input
 
-An aggregate query without `GROUP BY` always returns exactly one row, even if there are no input rows: `COUNT` is 0 and the other aggregates are NULL. With `GROUP BY`, no input rows means no groups, so no output rows.
+An aggregate query without `GROUP BY` always returns exactly one row, even if there are no input rows: `COUNT` is 0 and the other aggregates are NULL. `HAVING` can remove that row. With `GROUP BY`, no input rows means no groups, so no output rows.
 
 ### 17.6 ORDER BY and LIMIT
 
-`ORDER BY` of an aggregate query sorts the groups. Its keys are resolved against the select list as in Section 16.3, so they can use select aliases, positions, and expressions over them. Grouping expressions and aggregate functions that are not in the select list are not supported in `ORDER BY` yet.
+`ORDER BY` of an aggregate query sorts the groups. Its keys are resolved against the select list as in Section 16.3, so they can use select aliases, positions, and expressions over them. A key can also use a grouping column, or an expression over grouping columns, that is not in the select list, and grouping columns can be qualified (`ORDER BY t.a`). Aggregate functions in `ORDER BY` are not supported yet, whether or not they are in the select list; use a select alias or a position instead.
 
 ### 17.7 Memory
 

@@ -667,15 +667,12 @@ impl<'a> Parser<'a> {
       if group_by.is_none() && having.is_none() {
         LogicalPlan::UnresolvedProject(Rc::new(expressions), Rc::new(from))
       } else {
-        let aggregate = LogicalPlan::UnresolvedAggregate(
+        LogicalPlan::UnresolvedAggregate(
           Rc::new(group_by.unwrap_or_default()),
           Rc::new(expressions),
+          having.map(Rc::new),
           Rc::new(from),
-        );
-        match having {
-          Some(having) => LogicalPlan::UnresolvedFilter(Rc::new(having), Rc::new(aggregate)),
-          None => aggregate,
-        }
+        )
       }
     } else {
       LogicalPlan::UnresolvedLocalRelation(Rc::new(vec![expressions]))
@@ -2238,12 +2235,14 @@ pub mod tests {
 
   #[test]
   fn test_parser_group_by_having() {
-    // HAVING is a filter on top of the aggregate.
+    // HAVING is part of the aggregate: it can use aggregates that are not selected.
     assert_plan(
       "select a from test group by a having a > 1",
-      filter(
+      aggregate_having(
+        vec![identifier("a")],
+        vec![identifier("a")],
         greater_than(identifier("a"), int(1)),
-        aggregate(vec![identifier("a")], vec![identifier("a")], from(None, "test", None))
+        from(None, "test", None)
       )
     );
   }
@@ -2253,9 +2252,11 @@ pub mod tests {
     // The aggregate has no grouping expressions: the whole input is one group.
     assert_plan(
       "select a from test having a > 1",
-      filter(
+      aggregate_having(
+        vec![],
+        vec![identifier("a")],
         greater_than(identifier("a"), int(1)),
-        aggregate(vec![], vec![identifier("a")], from(None, "test", None))
+        from(None, "test", None)
       )
     );
   }
@@ -2268,9 +2269,11 @@ pub mod tests {
         5,
         sort(
           vec![sort_key(identifier("a"), false, true)],
-          filter(
+          aggregate_having(
+            vec![identifier("a")],
+            vec![identifier("a")],
             greater_than(identifier("a"), int(1)),
-            aggregate(vec![identifier("a")], vec![identifier("a")], from(None, "test", None))
+            from(None, "test", None)
           )
         )
       )
@@ -2613,13 +2616,11 @@ pub mod tests {
       "select a, count(*) from test group by a having count(*) > 1 order by count(*) desc",
       sort(
         vec![sort_key(function("count", vec![star()]), false, true)],
-        filter(
+        aggregate_having(
+          vec![identifier("a")],
+          vec![identifier("a"), function("count", vec![star()])],
           greater_than(function("count", vec![star()]), int(1)),
-          aggregate(
-            vec![identifier("a")],
-            vec![identifier("a"), function("count", vec![star()])],
-            from(None, "test", None)
-          )
+          from(None, "test", None)
         )
       )
     );

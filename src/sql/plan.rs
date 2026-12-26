@@ -882,6 +882,18 @@ fn display_sort_keys(f: &mut fmt::Formatter<'_>, keys: &[SortKey]) -> fmt::Resul
   Ok(())
 }
 
+// Writes `expressions` as a bracketed, comma-separated list.
+fn display_expressions(f: &mut fmt::Formatter<'_>, expressions: &[Expression]) -> fmt::Result {
+  write!(f, "[")?;
+  for (i, expr) in expressions.iter().enumerate() {
+    if i > 0 {
+      write!(f, ", ")?;
+    }
+    expr.display(f)?;
+  }
+  write!(f, "]")
+}
+
 // Returns the output of a node that computes `expressions` into a new row, one column per
 // expression. Parents must refer to these columns by position in that row (InputRef), not by
 // the defining expression: the expression is only valid against the node's own input.
@@ -930,6 +942,14 @@ fn local_relation_output_refs(
 
 #[derive(Debug, PartialEq)]
 pub enum LogicalPlan {
+  // Groups the rows of the child. Outputs one row per group: the values of the grouping
+  // expressions followed by the values of the aggregate functions. Without grouping expressions
+  // the whole input is one group.
+  Aggregate(
+    Rc<Vec<Expression>> /* grouping expressions */,
+    Rc<Vec<Expression>> /* aggregate functions */,
+    Rc<LogicalPlan> /* child */,
+  ),
   CreateSchema(Rc<String> /* schema name */),
   CreateTable(
     Rc<String> /* schema name */,
@@ -964,6 +984,7 @@ pub enum LogicalPlan {
   UnresolvedAggregate(
     Rc<Vec<Expression>> /* grouping expressions, empty if there is no GROUP BY */,
     Rc<Vec<Expression>> /* output (select) expressions */,
+    Option<Rc<Expression>> /* HAVING condition */,
     Rc<LogicalPlan> /* child */,
   ),
   UnresolvedCreateSchema(Rc<String> /* schema name */),
@@ -1016,6 +1037,17 @@ impl LogicalPlan {
   // This is not the user-facing output schema — for that, see PhysicalPlan::schema().
   pub fn output(&self) -> Res<Vec<(Rc<ExpressionContext>, Expression)>> {
     match self {
+      LogicalPlan::Aggregate(ref groups, ref aggregates, ref child) => {
+        let mut output = output_refs(&[groups.as_slice(), aggregates.as_slice()].concat())?;
+        // A grouping column stays reachable through the qualifier of the column: `t.a`.
+        let child_output = child.output()?;
+        for (i, group) in groups.iter().enumerate() {
+          if let Some((ctx, _)) = child_output.iter().find(|(_, expr)| expr == group) {
+            output[i].0 = ctx.clone();
+          }
+        }
+        Ok(output)
+      },
       LogicalPlan::CreateSchema(_) => Ok(Vec::new()),
       LogicalPlan::CreateTable(_, _, _) => Ok(Vec::new()),
       LogicalPlan::DeleteFrom(_) => Ok(Vec::new()),
@@ -1059,7 +1091,7 @@ impl LogicalPlan {
         }
         Ok(expressions)
       },
-      LogicalPlan::UnresolvedAggregate(_, _, _) => {
+      LogicalPlan::UnresolvedAggregate(_, _, _, _) => {
         Err(Error::SQLAnalysisError("UnresolvedAggregate".to_string()))
       },
       LogicalPlan::UnresolvedCreateSchema(_) => {
@@ -1124,6 +1156,13 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
   #[inline]
   fn display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      LogicalPlan::Aggregate(ref groups, ref aggregates, _) => {
+        write!(f, "Aggregate(groups: ")?;
+        display_expressions(f, groups)?;
+        write!(f, ", aggregates: ")?;
+        display_expressions(f, aggregates)?;
+        write!(f, ")")
+      },
       LogicalPlan::CreateSchema(ref schema_name) => write!(f, "CreateSchema({})", schema_name),
       LogicalPlan::CreateTable(ref schema_name, ref table_name, ref fields) => {
         write!(f, "CreateTable({}.{}, {})", schema_name, table_name, fields)
@@ -1172,7 +1211,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
           alias
         )
       },
-      LogicalPlan::UnresolvedAggregate(_, _, _) => write!(f, "UnresolvedAggregate"),
+      LogicalPlan::UnresolvedAggregate(_, _, _, _) => write!(f, "UnresolvedAggregate"),
       LogicalPlan::UnresolvedCreateSchema(_) => write!(f, "UnresolvedCreateSchema"),
       LogicalPlan::UnresolvedCreateTable(_, _, _) => write!(f, "UnresolvedCreateTable"),
       LogicalPlan::UnresolvedDeleteFrom(_) => write!(f, "UnresolvedDeleteFrom"),
@@ -1204,6 +1243,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
   #[inline]
   fn children(&self) -> Vec<&LogicalPlan> {
     match self {
+      LogicalPlan::Aggregate(_, _, ref child) => vec![child],
       LogicalPlan::CreateSchema(_) => Vec::new(),
       LogicalPlan::CreateTable(_, _, _) => Vec::new(),
       LogicalPlan::DeleteFrom(ref child) => vec![child],
@@ -1218,7 +1258,7 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::Sort(_, ref child) => vec![child],
       LogicalPlan::Subquery(_, ref child) => vec![child],
       LogicalPlan::TableScan(_, _, _) => Vec::new(),
-      LogicalPlan::UnresolvedAggregate(_, _, ref child) => vec![child],
+      LogicalPlan::UnresolvedAggregate(_, _, _, ref child) => vec![child],
       LogicalPlan::UnresolvedCreateSchema(_) => Vec::new(),
       LogicalPlan::UnresolvedCreateTable(_, _, _) => Vec::new(),
       LogicalPlan::UnresolvedDeleteFrom(ref child) => vec![child],
@@ -1243,6 +1283,10 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
   #[inline]
   fn copy(&self, mut children: Vec<LogicalPlan>) -> LogicalPlan {
     match self {
+      LogicalPlan::Aggregate(ref groups, ref aggregates, _) => {
+        let child = get_unary!("Aggregate", children);
+        LogicalPlan::Aggregate(groups.clone(), aggregates.clone(), Rc::new(child))
+      },
       LogicalPlan::CreateSchema(ref schema_name) => {
         LogicalPlan::CreateSchema(schema_name.clone())
       },
@@ -1298,9 +1342,14 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
       LogicalPlan::TableScan(ref schema_info, ref table_info, ref table_alias) => {
         LogicalPlan::TableScan(schema_info.clone(), table_info.clone(), table_alias.clone())
       },
-      LogicalPlan::UnresolvedAggregate(ref groups, ref exprs, _) => {
+      LogicalPlan::UnresolvedAggregate(ref groups, ref exprs, ref having, _) => {
         let child = get_unary!("UnresolvedAggregate", children);
-        LogicalPlan::UnresolvedAggregate(groups.clone(), exprs.clone(), Rc::new(child))
+        LogicalPlan::UnresolvedAggregate(
+          groups.clone(),
+          exprs.clone(),
+          having.clone(),
+          Rc::new(child)
+        )
       },
       LogicalPlan::UnresolvedCreateSchema(ref schema_name) => {
         LogicalPlan::UnresolvedCreateSchema(schema_name.clone())
@@ -1383,6 +1432,12 @@ impl TreeNode<LogicalPlan> for LogicalPlan {
 
 #[derive(Debug, PartialEq)]
 pub enum PhysicalPlan {
+  // See LogicalPlan::Aggregate.
+  Aggregate(
+    Rc<Vec<Expression>> /* grouping expressions */,
+    Rc<Vec<Expression>> /* aggregate functions */,
+    Rc<PhysicalPlan> /* child */,
+  ),
   CreateSchema(Rc<String> /* schema name */),
   CreateTable(
     Rc<String> /* schema name */,
@@ -1416,6 +1471,11 @@ impl PhysicalPlan {
   // Returns the output schema of rows produced by this plan node.
   pub fn schema(&self) -> Res<Fields> {
     match self {
+      PhysicalPlan::Aggregate(ref groups, ref aggregates, _) => {
+        groups.iter().chain(aggregates.iter()).map(|expr| {
+          Ok(Field::new(expr.name().to_string(), expr.data_type()?, expr.nullable()?))
+        }).collect::<Res<Vec<_>>>().map(Fields::new)
+      },
       PhysicalPlan::CreateSchema(_) => Ok(Fields::new(Vec::new())),
       PhysicalPlan::CreateTable(_, _, _) => Ok(Fields::new(Vec::new())),
       PhysicalPlan::DeleteFrom(_) => Ok(Fields::new(vec![
@@ -1460,6 +1520,13 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
   #[inline]
   fn display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      PhysicalPlan::Aggregate(ref groups, ref aggregates, _) => {
+        write!(f, "Aggregate(groups: ")?;
+        display_expressions(f, groups)?;
+        write!(f, ", aggregates: ")?;
+        display_expressions(f, aggregates)?;
+        write!(f, ")")
+      },
       PhysicalPlan::CreateSchema(ref schema_name) => write!(f, "CreateSchema({})", schema_name),
       PhysicalPlan::CreateTable(ref schema_name, ref table_name, ref fields) => {
         write!(f, "CreateTable({}.{}, {})", schema_name, table_name, fields)
@@ -1515,6 +1582,7 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
   #[inline]
   fn children(&self) -> Vec<&PhysicalPlan> {
     match self {
+      PhysicalPlan::Aggregate(_, _, ref child) => vec![child],
       PhysicalPlan::CreateSchema(_) => Vec::new(),
       PhysicalPlan::CreateTable(_, _, _) => Vec::new(),
       PhysicalPlan::DeleteFrom(ref child) => vec![child],
@@ -1534,6 +1602,10 @@ impl TreeNode<PhysicalPlan> for PhysicalPlan {
   #[inline]
   fn copy(&self, mut children: Vec<PhysicalPlan>) -> PhysicalPlan {
     match self {
+      PhysicalPlan::Aggregate(ref groups, ref aggregates, _) => {
+        let child = get_unary!("Aggregate", children);
+        PhysicalPlan::Aggregate(groups.clone(), aggregates.clone(), Rc::new(child))
+      },
       PhysicalPlan::CreateSchema(ref schema_name) => {
         PhysicalPlan::CreateSchema(schema_name.clone())
       },
@@ -1761,7 +1833,29 @@ pub mod dsl {
     expressions: Vec<Expression>,
     child: LogicalPlan
   ) -> LogicalPlan {
-    LogicalPlan::UnresolvedAggregate(Rc::new(groups), Rc::new(expressions), Rc::new(child))
+    LogicalPlan::UnresolvedAggregate(Rc::new(groups), Rc::new(expressions), None, Rc::new(child))
+  }
+
+  pub fn aggregate_node(
+    groups: Vec<Expression>,
+    aggregates: Vec<Expression>,
+    child: LogicalPlan
+  ) -> LogicalPlan {
+    LogicalPlan::Aggregate(Rc::new(groups), Rc::new(aggregates), Rc::new(child))
+  }
+
+  pub fn aggregate_having(
+    groups: Vec<Expression>,
+    expressions: Vec<Expression>,
+    having: Expression,
+    child: LogicalPlan
+  ) -> LogicalPlan {
+    LogicalPlan::UnresolvedAggregate(
+      Rc::new(groups),
+      Rc::new(expressions),
+      Some(Rc::new(having)),
+      Rc::new(child)
+    )
   }
 
   pub fn join(
@@ -2776,6 +2870,95 @@ pub mod tests {
     // The analyser rewrites children and passes them to copy, they must not be discarded.
     let expr = cast(int(1), Type::BIGINT);
     assert_eq!(TreeNode::copy(&expr, vec![int(2)]), cast(int(2), Type::BIGINT));
+  }
+
+  fn aggregate_over_values() -> LogicalPlan {
+    aggregate_node(
+      vec![input_ref(0, "k", Type::INT, true)],
+      vec![
+        agg(AggregateKind::Count, None),
+        agg(AggregateKind::Sum, Some(input_ref(1, "v", Type::INT, true))),
+        agg(AggregateKind::Max, Some(input_ref(2, "s", Type::TEXT, true))),
+      ],
+      LogicalPlan::LocalRelation(Rc::new(vec![vec![int(1), int(2), string("x")]]))
+    )
+  }
+
+  #[test]
+  fn test_plan_aggregate_output_is_groups_then_aggregates() {
+    let output = aggregate_over_values().output().unwrap();
+    let describe: Vec<(usize, String, Type, bool)> = output.iter().map(|(_, e)| match e {
+      Expression::InputRef(i, name, tpe, nullable) => {
+        (*i, name.to_string(), tpe.as_ref().clone(), *nullable)
+      },
+      other => panic!("expected InputRef, got {:?}", other),
+    }).collect();
+    assert_eq!(
+      describe,
+      vec![
+        (0, "k".to_string(), Type::INT, true),
+        (1, "count".to_string(), Type::BIGINT, false),
+        (2, "sum".to_string(), Type::BIGINT, true),
+        (3, "max".to_string(), Type::TEXT, true),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_plan_aggregate_without_groups_outputs_only_aggregates() {
+    let plan = aggregate_node(
+      vec![],
+      vec![agg(AggregateKind::Count, None)],
+      LogicalPlan::LocalRelation(Rc::new(vec![vec![int(1)]]))
+    );
+    let output = plan.output().unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(matches!(&output[0].1, Expression::InputRef(0, _, _, false)));
+  }
+
+  #[test]
+  fn test_plan_aggregate_display_children_and_copy() {
+    let plan = aggregate_over_values();
+    assert_eq!(
+      trees::plan_output(&plan),
+      "Aggregate(groups: [k:#0:INT], aggregates: [count(*), sum(v:#1:INT), max(s:#2:TEXT)])"
+    );
+    assert_eq!(TreeNode::children(&plan).len(), 1);
+    let new_child = || LogicalPlan::LocalRelation(Rc::new(vec![vec![int(9), int(9), string("y")]]));
+    match TreeNode::copy(&plan, vec![new_child()]) {
+      LogicalPlan::Aggregate(groups, aggregates, child) => {
+        assert_eq!(groups.len(), 1);
+        assert_eq!(aggregates.len(), 3);
+        assert_eq!(child.as_ref(), &new_child());
+      },
+      other => panic!("expected Aggregate, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_plan_physical_aggregate_schema() {
+    let plan = PhysicalPlan::Aggregate(
+      Rc::new(vec![input_ref(0, "k", Type::INT, true)]),
+      Rc::new(vec![
+        agg(AggregateKind::Count, None),
+        agg(AggregateKind::Avg, Some(input_ref(1, "v", Type::INT, true))),
+      ]),
+      Rc::new(PhysicalPlan::LocalRelation(Rc::new(vec![vec![int(1), int(2)]]))),
+    );
+    let fields = plan.schema().unwrap();
+    let described: Vec<(String, Type, bool)> = fields.get().iter()
+      .map(|f| (f.name().to_string(), f.data_type().clone(), f.nullable()))
+      .collect();
+    assert_eq!(
+      described,
+      vec![
+        ("k".to_string(), Type::INT, true),
+        ("count".to_string(), Type::BIGINT, false),
+        ("avg".to_string(), Type::DOUBLE, true),
+      ]
+    );
+    assert_eq!(TreeNode::children(&plan).len(), 1);
+    assert!(trees::plan_output(&plan).starts_with("Aggregate(groups: [k:#0:INT]"));
   }
 }
 

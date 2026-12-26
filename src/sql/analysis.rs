@@ -558,6 +558,138 @@ fn resolve_sort_keys(
   Ok(resolved)
 }
 
+// Returns true if the expression calls an aggregate function, resolved or not. Sort keys are
+// still unresolved when they are checked, so they hold `Function` calls.
+fn contains_aggregate_call(expr: &Expression) -> bool {
+  match expr {
+    Expression::AggregateFunction(_, _) => true,
+    Expression::Function(name, _) if AggregateKind::from_name(name).is_some() => true,
+    _ => trees::TreeNode::children(expr).into_iter().any(contains_aggregate_call),
+  }
+}
+
+// Returns a reference to the column at `position` of the output of an aggregate, which holds the
+// value of `expr`.
+fn aggregate_output_ref(position: usize, expr: &Expression) -> Res<Expression> {
+  Ok(
+    Expression::InputRef(
+      position,
+      Rc::new(expr.name().to_string()),
+      Rc::new(expr.data_type()?),
+      expr.nullable()?,
+    )
+  )
+}
+
+// Rewrites an expression that is evaluated once per group so that it reads the output of an
+// aggregate operator: the grouping expressions, followed by the aggregate functions.
+// A part of the expression that is a grouping expression, or an aggregate function, becomes a
+// reference to the output column. Aggregate functions that are not in `aggregates` yet are
+// added to it. Any other column cannot be evaluated per group, so it is an error.
+fn rewrite_over_aggregate(
+  expr: &Expression,
+  groups: &[Expression],
+  aggregates: &mut Vec<Expression>,
+) -> Res<Expression> {
+  if let Some(position) = groups.iter().position(|group| group == expr) {
+    return aggregate_output_ref(position, expr);
+  }
+
+  match expr {
+    Expression::AggregateFunction(_, _) => {
+      let position = match aggregates.iter().position(|aggregate| aggregate == expr) {
+        Some(position) => position,
+        None => {
+          aggregates.push(expr.clone());
+          aggregates.len() - 1
+        },
+      };
+      aggregate_output_ref(groups.len() + position, expr)
+    },
+    Expression::ColumnRef(_, _, _, _) | Expression::InputRef(_, _, _, _) => {
+      Err(
+        Error::SQLAnalysisError(
+          format!(
+            "Column {} must appear in the GROUP BY clause or be used in an aggregate function",
+            expr.name()
+          )
+        )
+      )
+    },
+    _ => {
+      let children = trees::TreeNode::children(expr)
+        .into_iter()
+        .map(|child| rewrite_over_aggregate(child, groups, aggregates))
+        .collect::<Res<Vec<_>>>()?;
+      Ok(trees::TreeNode::copy(expr, children))
+    },
+  }
+}
+
+// Plans an aggregate query: the groups of `child` are computed by an aggregate operator, and
+// the select list and the HAVING condition are evaluated for each group (SQL_SEMANTICS.md
+// section 17.3). The input expressions must be resolved.
+//
+//   Project(select list)
+//     Filter(HAVING)
+//       Aggregate(grouping expressions, aggregate functions)
+//         child
+fn plan_aggregate(
+  groups: Vec<Expression>,
+  select: &[Expression],
+  having: Option<&Expression>,
+  child: &Rc<LogicalPlan>,
+) -> Res<LogicalPlan> {
+  let mut aggregates = Vec::new();
+  let projection = select
+    .iter()
+    .map(|expr| rewrite_over_aggregate(expr, &groups, &mut aggregates))
+    .collect::<Res<Vec<_>>>()?;
+  let having = match having {
+    Some(expr) => Some(rewrite_over_aggregate(expr, &groups, &mut aggregates)?),
+    None => None,
+  };
+
+  let mut plan = LogicalPlan::Aggregate(Rc::new(groups), Rc::new(aggregates), child.clone());
+  if let Some(condition) = having {
+    plan = LogicalPlan::Filter(Rc::new(condition), Rc::new(plan));
+  }
+  Ok(LogicalPlan::Project(Rc::new(projection), Rc::new(plan)))
+}
+
+// Resolves a GROUP BY expression. A bare integer literal `n` is the n-th expression of the
+// select list (SQL_SEMANTICS.md section 17.2). Aggregate functions cannot be grouped by.
+fn resolve_group_expression(
+  expr: &Expression,
+  input: &[(Rc<ExpressionContext>, Expression)],
+  select: &[Expression],
+) -> Res<Expression> {
+  let resolved = match expr {
+    Expression::LiteralInt(position) => {
+      if *position < 1 || *position as usize > select.len() {
+        return Err(
+          Error::SQLAnalysisError(
+            format!("GROUP BY position {} is not in select list", position)
+          )
+        );
+      }
+      // An alias only names the column, the grouping needs the value.
+      match &select[*position as usize - 1] {
+        Expression::Alias(ref child, _) => child.as_ref().clone(),
+        other => other.clone(),
+      }
+    },
+    other => resolve_expression(other, input)?,
+  };
+
+  if resolved.contains_aggregate() {
+    return Err(
+      Error::SQLAnalysisError("Aggregate functions are not allowed in GROUP BY".to_string())
+    );
+  }
+  Ok(resolved)
+}
+
 fn resolve_expression_type(expr: &Expression) -> Res<Expression> {
   trees::transform_up(expr, &ExpressionRule::ResolveTypes)
 }
@@ -853,6 +985,17 @@ fn analysis_resolve_nodes(
       }
     },
     LogicalPlan::UnresolvedSort(ref keys, ref child) => {
+      // The check is made before the keys are resolved: the arguments of an aggregate are columns
+      // of the input of the aggregate, which cannot be resolved against the output.
+      // TODO: sort by an aggregate that is not selected, SQL_SEMANTICS.md section 17.6.
+      if keys.iter().any(|key| contains_aggregate_call(&key.expr)) {
+        return Err(
+          Error::SQLAnalysisError(
+            "Aggregate functions in ORDER BY are not supported yet".to_string()
+          )
+        );
+      }
+
       // Keys are resolved against the child's output first, so they can use select aliases and
       // positions: SELECT a AS x FROM t ORDER BY x.
       let output = child.output()?;
@@ -879,10 +1022,20 @@ fn analysis_resolve_nodes(
         Err(err) => Err(err),
       }
     },
-    // These nodes are parsed but not analysed or executed yet.
-    LogicalPlan::UnresolvedAggregate(_, _, _) => {
-      Err(Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string()))
+    LogicalPlan::UnresolvedAggregate(ref groups, ref select, ref having, ref child) => {
+      let input = child.output()?;
+      let select = resolve_expressions(select, &input)?;
+      let groups = groups
+        .iter()
+        .map(|group| resolve_group_expression(group, &input, &select))
+        .collect::<Res<Vec<_>>>()?;
+      let having = match having {
+        Some(condition) => Some(resolve_expression(condition, &input)?),
+        None => None,
+      };
+      plan_aggregate(groups, &select, having.as_ref(), child).map(Some)
     },
+    // These nodes are parsed but not analysed or executed yet.
     LogicalPlan::UnresolvedJoin(_, _, _, _) => {
       Err(Error::SQLAnalysisError("JOIN is not supported yet".to_string()))
     },
@@ -899,6 +1052,10 @@ fn analysis_resolve_nodes(
     },
     LogicalPlan::UnresolvedProject(ref expressions, ref child) => {
       let output = resolve_expressions(expressions, &child.output()?)?;
+      if output.iter().any(|expr| expr.contains_aggregate()) {
+        // Aggregate functions without GROUP BY: the whole input is one group.
+        return plan_aggregate(Vec::new(), &output, None, child).map(Some);
+      }
       Ok(Some(LogicalPlan::Project(Rc::new(output), child.clone())))
     },
     LogicalPlan::UnresolvedSubquery(ref alias, ref child) => {
@@ -1068,6 +1225,35 @@ fn analysis_resolve_types(plan: &LogicalPlan) -> Res<Option<LogicalPlan>> {
 
       if changed {
         Ok(Some(LogicalPlan::LocalRelation(Rc::new(resolved_exprs))))
+      } else {
+        Ok(None)
+      }
+    },
+    LogicalPlan::Aggregate(ref groups, ref aggregates, ref child) => {
+      let mut changed = false;
+      let mut resolve_all = |expressions: &[Expression]| -> Res<Vec<Expression>> {
+        let mut resolved_all = Vec::with_capacity(expressions.len());
+        for expr in expressions {
+          let resolved = resolve_expression_type(expr)?;
+          if &resolved != expr {
+            changed = true;
+          }
+          resolved.data_type()?;
+          resolved_all.push(resolved);
+        }
+        Ok(resolved_all)
+      };
+      let resolved_groups = resolve_all(groups)?;
+      let resolved_aggregates = resolve_all(aggregates)?;
+
+      if changed {
+        Ok(Some(
+          LogicalPlan::Aggregate(
+            Rc::new(resolved_groups),
+            Rc::new(resolved_aggregates),
+            child.clone()
+          )
+        ))
       } else {
         Ok(None)
       }
@@ -2068,11 +2254,20 @@ mod tests {
     }).unwrap_err()
   }
 
-  // Analyses `sql` against tables t(a INT, b INT, c TEXT) and u(a INT, c INT).
+  // Analyses `sql` against tables t(a INT, b INT, c TEXT), u(a INT, c INT) and w, which has one
+  // column of every type: w(bo BOOL, i INT, l BIGINT, f FLOAT, d DOUBLE, s TEXT).
   fn analyse_sql(sql: &str) -> Res<LogicalPlan> {
     let mut dbc = init_db();
     setup_table(&mut dbc, "t", &[("a", Type::INT), ("b", Type::INT), ("c", Type::TEXT)]);
     setup_table(&mut dbc, "u", &[("a", Type::INT), ("c", Type::INT)]);
+    setup_table(
+      &mut dbc,
+      "w",
+      &[
+        ("bo", Type::BOOL), ("i", Type::INT), ("l", Type::BIGINT),
+        ("f", Type::FLOAT), ("d", Type::DOUBLE), ("s", Type::TEXT),
+      ]
+    );
     dbc.with_txn(false, |txn| {
       let plan = crate::sql::parser::parse(sql).unwrap().pop().unwrap();
       analyse(&Session::builder().build(), &txn, plan)
@@ -2250,18 +2445,6 @@ mod tests {
   }
 
   #[test]
-  fn test_analyse_group_by_not_supported() {
-    assert_eq!(
-      analyse_sql_err("select a from t group by a"),
-      Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string())
-    );
-    assert_eq!(
-      analyse_sql_err("select a from t having a > 1"),
-      Error::SQLAnalysisError("GROUP BY and HAVING are not supported yet".to_string())
-    );
-  }
-
-  #[test]
   fn test_analyse_join_not_supported() {
     assert_eq!(
       analyse_sql_err("select * from t join u on t.a = u.a"),
@@ -2434,11 +2617,23 @@ mod tests {
     analyse_sql(sql).unwrap_err().to_string()
   }
 
+  // Returns the grouping expressions and the aggregate functions of the Aggregate node of `sql`.
+  fn aggregate_node(sql: &str) -> (Vec<Expression>, Vec<Expression>) {
+    fn find(plan: &LogicalPlan) -> Option<(Vec<Expression>, Vec<Expression>)> {
+      if let LogicalPlan::Aggregate(groups, aggregates, _) = plan {
+        return Some((groups.as_ref().clone(), aggregates.as_ref().clone()));
+      }
+      trees::TreeNode::children(plan).into_iter().find_map(find)
+    }
+    find(&analyse_sql(sql).unwrap()).expect("expected an Aggregate node")
+  }
+
   #[test]
   fn test_analyse_aggregate_functions_are_resolved() {
-    let exprs = project_exprs("select count(*), count(a), sum(a), avg(a), min(a), max(a) from t");
-    assert_eq!(exprs.len(), 6);
-    let kinds: Vec<AggregateKind> = exprs.iter().map(|e| match e {
+    let (groups, aggregates) =
+      aggregate_node("select count(*), count(a), sum(a), avg(a), min(a), max(a) from t");
+    assert!(groups.is_empty());
+    let kinds: Vec<AggregateKind> = aggregates.iter().map(|e| match e {
       Expression::AggregateFunction(kind, _) => *kind,
       other => panic!("expected AggregateFunction, got {:?}", other),
     }).collect();
@@ -2450,16 +2645,19 @@ mod tests {
       ]
     );
     // COUNT(*) has no argument, the others have a resolved one.
-    assert!(matches!(&exprs[0], Expression::AggregateFunction(_, None)));
-    assert!(matches!(&exprs[1], Expression::AggregateFunction(_, Some(_))));
+    assert!(matches!(&aggregates[0], Expression::AggregateFunction(_, None)));
+    assert!(matches!(&aggregates[1], Expression::AggregateFunction(_, Some(_))));
+    // The projection reads the results, it does not contain aggregate functions.
+    let exprs = project_exprs("select count(*), sum(a) from t");
+    assert!(exprs.iter().all(|e| !e.contains_aggregate()));
   }
 
   #[test]
   fn test_analyse_aggregate_function_names_are_case_insensitive() {
-    let exprs = project_exprs("select COUNT(*), Sum(a), MAX(b) from t");
-    assert!(matches!(&exprs[0], Expression::AggregateFunction(AggregateKind::Count, None)));
-    assert!(matches!(&exprs[1], Expression::AggregateFunction(AggregateKind::Sum, Some(_))));
-    assert!(matches!(&exprs[2], Expression::AggregateFunction(AggregateKind::Max, Some(_))));
+    let (_, aggregates) = aggregate_node("select COUNT(*), Sum(a), MAX(b) from t");
+    assert!(matches!(&aggregates[0], Expression::AggregateFunction(AggregateKind::Count, None)));
+    assert!(matches!(&aggregates[1], Expression::AggregateFunction(AggregateKind::Sum, Some(_))));
+    assert!(matches!(&aggregates[2], Expression::AggregateFunction(AggregateKind::Max, Some(_))));
   }
 
   #[test]
@@ -2500,12 +2698,15 @@ mod tests {
   #[test]
   fn test_analyse_aggregate_function_in_expression() {
     // Aggregates can be used inside other expressions, and take expressions as arguments.
-    let exprs = project_exprs("select count(*) + 1, -sum(a), max(a + b) as m from t");
+    let sql = "select count(*) + 1, -sum(a), max(a + b) as m from t";
+    let exprs = project_exprs(sql);
     assert_eq!(exprs.len(), 3);
     assert_eq!(exprs[0].data_type().unwrap(), Type::BIGINT);
     assert_eq!(exprs[1].data_type().unwrap(), Type::BIGINT);
     assert_eq!(exprs[2].data_type().unwrap(), Type::INT);
-    assert!(exprs.iter().all(|e| e.contains_aggregate()));
+    assert_eq!(exprs[2].name(), "m");
+    let (_, aggregates) = aggregate_node(sql);
+    assert_eq!(aggregates.len(), 3);
   }
 
   #[test]
@@ -2577,6 +2778,327 @@ mod tests {
     // An unknown column inside a function call is reported before the function itself.
     let err = analyse_sql("select max(zzz) from t").unwrap_err();
     assert!(err.to_string().contains("Unknown expressions found"), "{}", err);
+  }
+
+  //===================
+  // Aggregate queries
+  //===================
+
+  // Returns the types of the output columns of `sql`.
+  fn output_types(sql: &str) -> Vec<Type> {
+    match analyse_sql(sql).unwrap() {
+      LogicalPlan::Project(exprs, _) => exprs.iter().map(|e| e.data_type().unwrap()).collect(),
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  fn output_names(sql: &str) -> Vec<String> {
+    project_exprs(sql).iter().map(|e| e.name().to_string()).collect()
+  }
+
+  #[test]
+  fn test_analyse_group_by_plan_shape() {
+    // Project(Aggregate(TableScan)), the projection reads the output of the aggregate.
+    match analyse_sql("select a, count(*) from t group by a").unwrap() {
+      LogicalPlan::Project(exprs, child) => {
+        assert_eq!(exprs.len(), 2);
+        assert!(matches!(&exprs[0], Expression::InputRef(0, name, _, _) if name.as_str() == "a"));
+        assert!(
+          matches!(&exprs[1], Expression::InputRef(1, name, _, _) if name.as_str() == "count")
+        );
+        match child.as_ref() {
+          LogicalPlan::Aggregate(groups, aggregates, grandchild) => {
+            assert_eq!(groups.len(), 1);
+            assert!(matches!(&groups[0], Expression::ColumnRef(_, _, _, 0)));
+            assert_eq!(aggregates.len(), 1);
+            assert!(matches!(grandchild.as_ref(), LogicalPlan::TableScan(_, _, _)));
+          },
+          other => panic!("expected Aggregate, got {:?}", other),
+        }
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_having_is_a_filter_over_the_aggregate() {
+    match analyse_sql("select a from t group by a having count(*) > 1").unwrap() {
+      LogicalPlan::Project(_, child) => match child.as_ref() {
+        LogicalPlan::Filter(condition, grandchild) => {
+          assert!(!condition.contains_aggregate());
+          assert_eq!(condition.data_type().unwrap(), Type::BOOL);
+          assert!(matches!(grandchild.as_ref(), LogicalPlan::Aggregate(_, _, _)));
+        },
+        other => panic!("expected Filter, got {:?}", other),
+      },
+      other => panic!("expected Project, got {:?}", other),
+    }
+  }
+
+  #[test]
+  fn test_analyse_having_aggregate_that_is_not_selected() {
+    let (_, aggregates) = aggregate_node("select a from t group by a having max(b) > 1");
+    assert_eq!(aggregates.len(), 1);
+    assert_eq!(output_names("select a from t group by a having max(b) > 1"), vec!["a"]);
+  }
+
+  #[test]
+  fn test_analyse_equal_aggregates_are_computed_once() {
+    let sql = "select count(*), count(*) + 1, sum(a), sum(a) * 2 from t having sum(a) > 1";
+    let (_, aggregates) = aggregate_node(sql);
+    assert_eq!(aggregates.len(), 2);
+    // Different arguments are different aggregates.
+    let (_, aggregates) = aggregate_node("select sum(a), sum(b), sum(a + b) from t");
+    assert_eq!(aggregates.len(), 3);
+  }
+
+  #[test]
+  fn test_analyse_having_without_group_by_is_one_group() {
+    let (groups, aggregates) = aggregate_node("select count(*) from t having count(*) > 2");
+    assert!(groups.is_empty());
+    assert_eq!(aggregates.len(), 1);
+    let (groups, _) = aggregate_node("select 1 from t having true");
+    assert!(groups.is_empty());
+  }
+
+  #[test]
+  fn test_analyse_group_by_expressions() {
+    // A grouping expression is recognised in the select list when it is the same expression.
+    assert!(analyse_sql("select a + 1, count(*) from t group by a + 1").is_ok());
+    // An expression over a grouping column is fine, and so is a constant.
+    assert!(analyse_sql("select a + 1, 7, count(*) from t group by a").is_ok());
+    assert!(analyse_sql("select cast(a as bigint), count(*) from t group by a").is_ok());
+    assert!(analyse_sql("select a, b, count(*) from t group by a, b").is_ok());
+    // Grouping by an expression does not make its columns available.
+    let err = analysis_err_message("select a from t group by a + 1");
+    assert!(err.contains("Column a must appear in the GROUP BY clause"), "{}", err);
+    // The same column twice is one group.
+    assert!(analyse_sql("select a, count(*) from t group by a, a").is_ok());
+  }
+
+  #[test]
+  fn test_analyse_group_by_position_and_alias() {
+    assert!(analyse_sql("select a, count(*) from t group by 1").is_ok());
+    let (groups, _) = aggregate_node("select b as x, count(*) from t group by 1");
+    assert!(matches!(&groups[0], Expression::ColumnRef(_, _, _, 1)));
+    assert_eq!(output_names("select b as x, count(*) from t group by 1"), vec!["x", "count"]);
+    for (sql, message) in [
+      ("select a from t group by 0", "GROUP BY position 0 is not in select list"),
+      ("select a from t group by 2", "GROUP BY position 2 is not in select list"),
+      ("select count(*) from t group by 1", "Aggregate functions are not allowed in GROUP BY"),
+      // Select aliases are not available in GROUP BY.
+      ("select a as x from t group by x", "Unknown expressions found"),
+    ] {
+      let err = analysis_err_message(sql);
+      assert!(err.contains(message), "{}: expected '{}', got '{}'", sql, message, err);
+    }
+  }
+
+  #[test]
+  fn test_analyse_aggregate_query_errors() {
+    for (sql, message) in [
+      ("select a, count(*) from t", "Column a must appear in the GROUP BY clause"),
+      ("select a from t group by b", "Column a must appear in the GROUP BY clause"),
+      ("select a from t having count(*) > 1", "Column a must appear in the GROUP BY clause"),
+      ("select count(*) from t group by a having b > 1", "Column b must appear in the GROUP BY"),
+      ("select count(*) from t group by count(*)", "not allowed in GROUP BY"),
+      ("select count(*) from t group by sum(a)", "not allowed in GROUP BY"),
+      ("select count(*) from t group by zzz", "Unknown expressions found"),
+      ("select zzz, count(*) from t group by a", "Unknown expressions found"),
+      ("select count(*) from t group by a having zzz > 1", "Unknown expressions found"),
+      ("select a from t group by a having a", "BOOL"),
+    ] {
+      let err = analysis_err_message(sql);
+      assert!(err.contains(message), "{}: expected '{}', got '{}'", sql, message, err);
+    }
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by() {
+    // The sort keys are the select list: aliases, positions, grouping columns.
+    for sql in [
+      "select a, count(*) as n from t group by a order by n desc",
+      "select a, count(*) from t group by a order by 2, 1",
+      "select a, count(*) from t group by a order by a",
+      // A grouping column that is not selected.
+      "select count(*) from t group by a order by a",
+      "select count(*) as n from t order by n",
+    ] {
+      assert!(analyse_sql(sql).is_ok(), "{}: {:?}", sql, analyse_sql(sql).err());
+    }
+    // Sorting by an aggregate that is not selected is not supported yet.
+    for sql in [
+      "select a from t group by a order by count(*)",
+      "select a, count(*) from t group by a order by count(*)",
+      "select a from t group by a order by sum(b) desc",
+    ] {
+      assert_eq!(
+        analysis_err_message(sql),
+        "Analysis error: Aggregate functions in ORDER BY are not supported yet",
+        "{}",
+        sql
+      );
+    }
+  }
+
+  #[test]
+  fn test_analyse_aggregate_order_by_qualified_grouping_column() {
+    // The grouping column is reachable by its qualifier, as in a query without aggregates.
+    assert!(analyse_sql("select a, count(*) from t group by a order by t.a").is_ok());
+    assert!(analyse_sql("select count(*) from t group by t.a order by a").is_ok());
+    assert!(analyse_sql("select s.a, count(*) from (select a from t) s group by s.a order by s.a")
+      .is_ok());
+    // The qualifier must name the table, and the column must be a grouping column.
+    assert!(analyse_sql("select a, count(*) from t group by a order by u.a").is_err());
+    assert!(analyse_sql("select a, count(*) from t group by a order by t.b").is_err());
+    assert!(analyse_sql("select x.a, count(*) from t x group by x.a order by t.a").is_err());
+  }
+
+  #[test]
+  fn test_analyse_aggregate_over_subquery_and_alias() {
+    assert!(analyse_sql("select s.a, count(*) from (select a, b from t) s group by s.a").is_ok());
+    assert!(analyse_sql("select x.a, sum(x.b) from t x group by x.a").is_ok());
+    assert!(analyse_sql("select x.a, sum(t.b) from t x group by x.a").is_err());
+    assert!(analyse_sql("select sum(s.b) from (select a, b from t) s").is_ok());
+    // A column that is not grouped, in a subquery.
+    assert!(analyse_sql("select s.b, count(*) from (select a, b from t) s group by s.a").is_err());
+  }
+
+  #[test]
+  fn test_analyse_aggregate_output_names() {
+    assert_eq!(
+      output_names("select a, count(*), sum(b), avg(b), min(b), max(b) from t group by a"),
+      vec!["a", "count", "sum", "avg", "min", "max"]
+    );
+    assert_eq!(
+      output_names("select count(*) as n, sum(a) total, a + 1 from t group by a"),
+      vec!["n", "total", "?col?"]
+    );
+  }
+
+  //===================================
+  // Types of aggregate query outputs
+  //===================================
+
+  #[test]
+  fn test_analyse_aggregate_types_by_column_type() {
+    // Table w has a column of every type.
+    assert_eq!(
+      output_types(
+        "select count(*), count(bo), count(i), count(l), count(f), count(d), count(s) from w"
+      ),
+      vec![Type::BIGINT; 7]
+    );
+    assert_eq!(
+      output_types("select sum(i), sum(l), sum(f), sum(d) from w"),
+      vec![Type::BIGINT, Type::BIGINT, Type::FLOAT, Type::DOUBLE]
+    );
+    assert_eq!(output_types("select avg(i), avg(l), avg(f), avg(d) from w"), vec![Type::DOUBLE; 4]);
+    assert_eq!(
+      output_types("select min(bo), min(i), min(l), min(f), min(d), min(s) from w"),
+      vec![Type::BOOL, Type::INT, Type::BIGINT, Type::FLOAT, Type::DOUBLE, Type::TEXT]
+    );
+    assert_eq!(
+      output_types("select max(bo), max(i), max(l), max(f), max(d), max(s) from w"),
+      vec![Type::BOOL, Type::INT, Type::BIGINT, Type::FLOAT, Type::DOUBLE, Type::TEXT]
+    );
+  }
+
+  #[test]
+  fn test_analyse_aggregate_rejects_unsupported_column_types() {
+    for sql in ["select sum(s) from w", "select sum(bo) from w", "select avg(s) from w",
+      "select avg(bo) from w"] {
+      let err = analysis_err_message(sql);
+      assert!(err.contains("does not support an argument of type"), "{}: {}", sql, err);
+    }
+  }
+
+  #[test]
+  fn test_analyse_aggregate_types_of_argument_expressions() {
+    // The type of the argument follows the usual promotion rules, the result follows the
+    // aggregate.
+    assert_eq!(
+      output_types("select sum(i + l), sum(i + 1), sum(i * 1.5), sum(f + 1) from w"),
+      vec![Type::BIGINT, Type::BIGINT, Type::DOUBLE, Type::FLOAT]
+    );
+    assert_eq!(
+      output_types("select avg(i / 2), avg(f), avg(i + d) from w"),
+      vec![Type::DOUBLE; 3]
+    );
+    assert_eq!(
+      output_types(
+        "select min(i + l), max(i + 1.5), min(s || s), max(i > 1), min(cast(i as double)) from w"
+      ),
+      vec![Type::BIGINT, Type::DOUBLE, Type::TEXT, Type::BOOL, Type::DOUBLE]
+    );
+    assert_eq!(
+      output_types(
+        "select max(case when i > 1 then s end), sum(case when i > 1 then l else i end) from w"
+      ),
+      vec![Type::TEXT, Type::BIGINT]
+    );
+    assert_eq!(
+      output_types("select count(i + l), count(s || 'x'), sum(-i), min(+l) from w"),
+      vec![Type::BIGINT, Type::BIGINT, Type::BIGINT, Type::BIGINT]
+    );
+  }
+
+  #[test]
+  fn test_analyse_aggregate_types_of_null_arguments() {
+    assert_eq!(
+      output_types("select count(null), sum(null), avg(null), min(null), max(null) from w"),
+      vec![Type::BIGINT, Type::NULL, Type::DOUBLE, Type::NULL, Type::NULL]
+    );
+  }
+
+  #[test]
+  fn test_analyse_aggregate_types_of_expressions_over_results() {
+    // Arithmetic and comparison over aggregate results use the types of the results.
+    assert_eq!(
+      output_types("select count(*) + 1, sum(i) + l from w group by l"),
+      vec![Type::BIGINT, Type::BIGINT]
+    );
+    assert_eq!(
+      output_types("select sum(f) + sum(d), sum(i) * 1.5, avg(i) + 1, max(l) - min(i) from w"),
+      vec![Type::DOUBLE, Type::DOUBLE, Type::DOUBLE, Type::BIGINT]
+    );
+    assert_eq!(
+      output_types("select count(*) > 1, max(i) = min(l), sum(d) is null, not (avg(f) > 1) from w"),
+      vec![Type::BOOL; 4]
+    );
+    assert_eq!(
+      output_types(
+        "select cast(count(*) as int), cast(sum(i) as text), cast(avg(l) as float) from w"
+      ),
+      vec![Type::INT, Type::TEXT, Type::FLOAT]
+    );
+  }
+
+  #[test]
+  fn test_analyse_group_by_column_types() {
+    // The grouping columns keep their types.
+    assert_eq!(
+      output_types("select bo, i, l, f, d, s, count(*) from w group by bo, i, l, f, d, s"),
+      vec![Type::BOOL, Type::INT, Type::BIGINT, Type::FLOAT, Type::DOUBLE, Type::TEXT, Type::BIGINT]
+    );
+    // Grouping by expressions.
+    assert_eq!(
+      output_types(
+        "select i + l, i > 1, s || 'x', count(*) from w group by i + l, i > 1, s || 'x'"
+      ),
+      vec![Type::BIGINT, Type::BOOL, Type::TEXT, Type::BIGINT]
+    );
+  }
+
+  #[test]
+  fn test_analyse_aggregate_nullability() {
+    // COUNT is never NULL; the other aggregates are NULL for a group without values.
+    let exprs = project_exprs("select count(*), count(i), sum(i), avg(i), min(i), max(i) from w");
+    let nullable: Vec<bool> = exprs.iter().map(|e| e.nullable().unwrap()).collect();
+    assert_eq!(nullable, vec![false, false, true, true, true, true]);
+    // A grouping column keeps the nullability of the column.
+    let exprs = project_exprs("select i, count(*) from w group by i");
+    assert_eq!(exprs[0].nullable().unwrap(), true);
   }
 }
 
