@@ -10,6 +10,8 @@
 //! equals NULL, NaN equals NaN, 0.0 equals -0.0) exactly when their encodings are equal, so the
 //! same encoding can key a hash table.
 
+use std::cmp::Ordering;
+
 // A single value to encode.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KeyValue<'a> {
@@ -68,6 +70,24 @@ pub fn encode_key_part(buf: &mut Vec<u8>, value: KeyValue, ascending: bool, null
     for byte in &mut buf[start..] {
       *byte = !*byte;
     }
+  }
+}
+
+// Compares two values of the same type that are not NULL, in the SQL order that the encoding
+// above preserves: numbers numerically, NaN greater than every other floating point value and
+// equal to itself, 0.0 equal to -0.0, text by UTF-8 bytes, and FALSE < TRUE. The comparison
+// operators and MIN/MAX use it, so every part of the engine orders values the same way.
+// Floats compare as their encoded bits, which are the definition of their order.
+pub fn cmp_key_values(a: KeyValue, b: KeyValue) -> Ordering {
+  match (a, b) {
+    (KeyValue::Bool(l), KeyValue::Bool(r)) => l.cmp(&r),
+    (KeyValue::Int(l), KeyValue::Int(r)) => l.cmp(&r),
+    (KeyValue::BigInt(l), KeyValue::BigInt(r)) => l.cmp(&r),
+    // An f32 widens to an f64 without loss, and NaN stays NaN.
+    (KeyValue::Float(l), KeyValue::Float(r)) => double_bits(l as f64).cmp(&double_bits(r as f64)),
+    (KeyValue::Double(l), KeyValue::Double(r)) => double_bits(l).cmp(&double_bits(r)),
+    (KeyValue::Text(l), KeyValue::Text(r)) => l.as_bytes().cmp(r.as_bytes()),
+    (l, r) => unreachable!("Cannot compare {:?} and {:?}", l, r),
   }
 }
 
@@ -275,5 +295,32 @@ mod tests {
     for pair in ordered.windows(2) {
       assert!(pair[0] < pair[1]);
     }
+  }
+
+  #[test]
+  fn test_cmp_key_values_orders_every_type() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    assert_eq!(cmp_key_values(KeyValue::Bool(false), KeyValue::Bool(true)), Less);
+    assert_eq!(cmp_key_values(KeyValue::Int(i32::MIN), KeyValue::Int(i32::MAX)), Less);
+    assert_eq!(cmp_key_values(KeyValue::BigInt(2), KeyValue::BigInt(-2)), Greater);
+    assert_eq!(cmp_key_values(KeyValue::Text("a\0"), KeyValue::Text("a")), Greater);
+    assert_eq!(cmp_key_values(KeyValue::Text("é"), KeyValue::Text("z")), Greater);
+    for (l, r, expected) in [
+      (1.0, 2.0, Less),
+      (0.0, -0.0, Equal),
+      (f64::NAN, f64::NAN, Equal),
+      (f64::NAN, f64::INFINITY, Greater),
+      (f64::NEG_INFINITY, f64::NAN, Less),
+      (f64::NEG_INFINITY, f64::INFINITY, Less),
+    ] {
+      assert_eq!(cmp_key_values(KeyValue::Double(l), KeyValue::Double(r)), expected);
+      assert_eq!(cmp_key_values(KeyValue::Float(l as f32), KeyValue::Float(r as f32)), expected);
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "Cannot compare")]
+  fn test_cmp_key_values_rejects_other_types() {
+    cmp_key_values(KeyValue::Int(1), KeyValue::BigInt(1));
   }
 }

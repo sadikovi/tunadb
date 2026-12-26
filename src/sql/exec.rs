@@ -13,7 +13,7 @@ use crate::sql::catalog::{
   INFORMATION_SCHEMA_RELATIONS,
   INFORMATION_SCHEMA_SCHEMATA,
 };
-use crate::sql::key::{KeyValue, encode_key_part};
+use crate::sql::key::{KeyValue, cmp_key_values, encode_key_part};
 use crate::sql::mem::{MemSize, MemoryPool, Reservation, spill_unimplemented};
 use crate::sql::plan::{
   AggregateKind,
@@ -285,62 +285,15 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
         (l, r) => unreachable!("Divide: unexpected type combination {:?} / {:?}", l, r),
       }
     },
-    // NaN = NaN -> TRUE; NaN = x -> FALSE for all non-NaN x (§8.6).
+    // The comparison operators order values as ORDER BY does, NaN included (§8.6).
     Expression::Equals(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => Ok(ExprEvalResult::Bool(l == r)),
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => Ok(ExprEvalResult::Bool(l == r)),
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          Ok(ExprEvalResult::Bool(l.is_nan() && r.is_nan() || l == r))
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          Ok(ExprEvalResult::Bool(l.is_nan() && r.is_nan() || l == r))
-        },
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => Ok(ExprEvalResult::Bool(l == r)),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l == r)),
-        (l, r) => unreachable!("Equals: unexpected type combination {:?} == {:?}", l, r),
-      }
+      compare(left, right, row, |ordering| ordering == Ordering::Equal)
     },
     Expression::GreaterThan(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => Ok(ExprEvalResult::Bool(l > r)),
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => Ok(ExprEvalResult::Bool(l > r)),
-        // NaN is considered the largest value (postgres sort semantics); NaN > NaN is false.
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          Ok(ExprEvalResult::Bool(!r.is_nan() && (l.is_nan() || l > r)))
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          Ok(ExprEvalResult::Bool(!r.is_nan() && (l.is_nan() || l > r)))
-        },
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => Ok(ExprEvalResult::Bool(l > r)),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l > r)),
-        (l, r) => unreachable!("GreaterThan: unexpected type combination {:?} > {:?}", l, r),
-      }
+      compare(left, right, row, |ordering| ordering == Ordering::Greater)
     },
     Expression::GreaterThanEquals(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => Ok(ExprEvalResult::Bool(l >= r)),
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => Ok(ExprEvalResult::Bool(l >= r)),
-        // NaN >= NaN is true (NaN equals itself); NaN >= x is true; x >= NaN is false.
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          Ok(ExprEvalResult::Bool(l.is_nan() || (!r.is_nan() && l >= r)))
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          Ok(ExprEvalResult::Bool(l.is_nan() || (!r.is_nan() && l >= r)))
-        },
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => Ok(ExprEvalResult::Bool(l >= r)),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l >= r)),
-        (l, r) => unreachable!("GreaterThanEquals: unexpected type combination {:?} >= {:?}", l, r),
-      }
+      compare(left, right, row, |ordering| ordering != Ordering::Less)
     },
     Expression::AggregateFunction(kind, _) => {
       unreachable!("AggregateFunction: {} is evaluated by the aggregate operator", kind.name())
@@ -361,42 +314,10 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
       Ok(ExprEvalResult::Bool(expr_eval(child, row)? != ExprEvalResult::Null))
     },
     Expression::LessThan(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => Ok(ExprEvalResult::Bool(l < r)),
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => Ok(ExprEvalResult::Bool(l < r)),
-        // NaN < NaN is false; NaN < x is false; x < NaN is true.
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          Ok(ExprEvalResult::Bool(!l.is_nan() && (r.is_nan() || l < r)))
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          Ok(ExprEvalResult::Bool(!l.is_nan() && (r.is_nan() || l < r)))
-        },
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => Ok(ExprEvalResult::Bool(l < r)),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l < r)),
-        (l, r) => unreachable!("LessThan: unexpected type combination {:?} < {:?}", l, r),
-      }
+      compare(left, right, row, |ordering| ordering == Ordering::Less)
     },
     Expression::LessThanEquals(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => Ok(ExprEvalResult::Bool(l <= r)),
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => Ok(ExprEvalResult::Bool(l <= r)),
-        // NaN <= NaN is true; NaN <= x is false; x <= NaN is true.
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          Ok(ExprEvalResult::Bool(r.is_nan() || (!l.is_nan() && l <= r)))
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          Ok(ExprEvalResult::Bool(r.is_nan() || (!l.is_nan() && l <= r)))
-        },
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => Ok(ExprEvalResult::Bool(l <= r)),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l <= r)),
-        (l, r) => unreachable!("LessThanEquals: unexpected type combination {:?} <= {:?}", l, r),
-      }
+      compare(left, right, row, |ordering| ordering != Ordering::Greater)
     },
     Expression::LiteralBool(value) => Ok(ExprEvalResult::Bool(*value)),
     Expression::LiteralInt(value) => Ok(ExprEvalResult::Int(*value)),
@@ -434,23 +355,7 @@ fn expr_eval(expr: &Expression, row: &Row) -> Res<ExprEvalResult> {
       }
     },
     Expression::NotEquals(ref left, ref right) => {
-      let lvalue = expr_eval(left, row)?;
-      let rvalue = expr_eval(right, row)?;
-      match (lvalue, rvalue) {
-        (ExprEvalResult::Null, _) | (_, ExprEvalResult::Null) => Ok(ExprEvalResult::Null),
-        (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => Ok(ExprEvalResult::Bool(l != r)),
-        (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => Ok(ExprEvalResult::Bool(l != r)),
-        // NaN != NaN is false (NaN equals itself); NaN != x is true for all non-NaN x.
-        (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => {
-          Ok(ExprEvalResult::Bool(!(l.is_nan() && r.is_nan()) && l != r))
-        },
-        (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => {
-          Ok(ExprEvalResult::Bool(!(l.is_nan() && r.is_nan()) && l != r))
-        },
-        (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => Ok(ExprEvalResult::Bool(l != r)),
-        (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => Ok(ExprEvalResult::Bool(l != r)),
-        (l, r) => unreachable!("NotEquals: unexpected type combination {:?} != {:?}", l, r),
-      }
+      compare(left, right, row, |ordering| ordering != Ordering::Equal)
     },
     Expression::Null => Ok(ExprEvalResult::Null),
     Expression::Or(ref left, ref right) => {
@@ -846,29 +751,25 @@ fn sort_rows(
   Ok(RowIter::from_reserved(rows, reservation))
 }
 
-// Orders floating point numbers as ORDER BY does (SQL_SEMANTICS.md section 16.2): NaN is greater
-// than every other value and equal to itself, and -0.0 equals 0.0.
-fn cmp_floats(a: f64, b: f64) -> Ordering {
-  match (a.is_nan(), b.is_nan()) {
-    (true, true) => Ordering::Equal,
-    (true, false) => Ordering::Greater,
-    (false, true) => Ordering::Less,
-    (false, false) => a.partial_cmp(&b).expect("Non-NaN floats are comparable"),
-  }
+// Compares two non-NULL values of the same type in the order of ORDER BY.
+fn cmp_values(a: &ExprEvalResult, b: &ExprEvalResult) -> Ordering {
+  cmp_key_values(key_value(a), key_value(b))
 }
 
-// Compares two non-NULL values of the same type.
-fn cmp_values(a: &ExprEvalResult, b: &ExprEvalResult) -> Ordering {
-  match (a, b) {
-    (ExprEvalResult::Bool(l), ExprEvalResult::Bool(r)) => l.cmp(r),
-    (ExprEvalResult::Int(l), ExprEvalResult::Int(r)) => l.cmp(r),
-    (ExprEvalResult::BigInt(l), ExprEvalResult::BigInt(r)) => l.cmp(r),
-    (ExprEvalResult::Float(l), ExprEvalResult::Float(r)) => cmp_floats(*l as f64, *r as f64),
-    (ExprEvalResult::Double(l), ExprEvalResult::Double(r)) => cmp_floats(*l, *r),
-    // Strings compare by their UTF-8 bytes.
-    (ExprEvalResult::Text(l), ExprEvalResult::Text(r)) => l.as_bytes().cmp(r.as_bytes()),
-    (l, r) => unreachable!("Aggregate: unexpected type combination {:?} and {:?}", l, r),
+// Evaluates a comparison operator: NULL if an operand is NULL, otherwise `matches` applied to the
+// order of the operands.
+fn compare(
+  left: &Expression,
+  right: &Expression,
+  row: &Row,
+  matches: fn(Ordering) -> bool,
+) -> Res<ExprEvalResult> {
+  let lvalue = expr_eval(left, row)?;
+  let rvalue = expr_eval(right, row)?;
+  if lvalue == ExprEvalResult::Null || rvalue == ExprEvalResult::Null {
+    return Ok(ExprEvalResult::Null);
   }
+  Ok(ExprEvalResult::Bool(matches(cmp_values(&lvalue, &rvalue))))
 }
 
 // Heap memory held by a value, on top of the size of the value itself.
@@ -1419,7 +1320,7 @@ pub fn execute(session: &Session, txn: &TransactionRef, plan: &PhysicalPlan) -> 
 mod tests {
   use std::rc::Rc;
   use super::{
-    Accumulator, ExprEvalResult, RowIter, aggregate_rows, cmp_floats, execute, expr_eval, join_rows,
+    Accumulator, ExprEvalResult, RowIter, aggregate_rows, execute, expr_eval, join_rows,
     sort_rows,
   };
   use crate::common::error::Error;
@@ -2720,19 +2621,6 @@ mod tests {
   }
 
   #[test]
-  fn test_cmp_floats() {
-    use std::cmp::Ordering;
-    assert_eq!(cmp_floats(1.0, 2.0), Ordering::Less);
-    assert_eq!(cmp_floats(2.0, 1.0), Ordering::Greater);
-    assert_eq!(cmp_floats(1.0, 1.0), Ordering::Equal);
-    assert_eq!(cmp_floats(0.0, -0.0), Ordering::Equal);
-    assert_eq!(cmp_floats(f64::NAN, f64::NAN), Ordering::Equal);
-    assert_eq!(cmp_floats(f64::NAN, f64::INFINITY), Ordering::Greater);
-    assert_eq!(cmp_floats(f64::NEG_INFINITY, f64::NAN), Ordering::Less);
-    assert_eq!(cmp_floats(f64::NEG_INFINITY, f64::INFINITY), Ordering::Less);
-  }
-
-  #[test]
   fn test_accumulator_min_max_text_reports_memory_change() {
     let mut acc = Accumulator::new(AggregateKind::Max, Some(&Type::TEXT));
     let first = acc.update(&text("abc")).unwrap();
@@ -3402,6 +3290,88 @@ mod tests {
     let mut left: Vec<i32> = rows.iter().map(|r| r.get_i32(0)).collect();
     left.sort();
     assert_eq!(left, vec![1, 2]);
+  }
+
+  //==========
+  // Ordering
+  //==========
+
+  // Every place that orders values must agree: the key encoding of ORDER BY and GROUP BY, the
+  // comparison function, the operators and MIN/MAX.
+  #[test]
+  fn test_ordering_agrees_everywhere() {
+    use crate::sql::key::{KeyValue, cmp_key_values, encode_key_part};
+    use std::cmp::Ordering;
+
+    let literal = |value: &KeyValue| match value {
+      KeyValue::Bool(v) => Expression::LiteralBool(*v),
+      KeyValue::Int(v) => Expression::LiteralInt(*v),
+      KeyValue::BigInt(v) => Expression::LiteralBigInt(*v),
+      KeyValue::Float(v) => Expression::LiteralFloat(*v),
+      KeyValue::Double(v) => Expression::LiteralDouble(*v),
+      KeyValue::Text(v) => Expression::LiteralString(Rc::new(v.to_string())),
+      KeyValue::Null => unreachable!(),
+    };
+    let eval_bool = |expr: Expression| match expr_eval(&expr, &Row::new(0)).unwrap() {
+      ExprEvalResult::Bool(value) => value,
+      other => panic!("expected BOOL, got {:?}", other),
+    };
+    let encode = |value: KeyValue| {
+      let mut buf = Vec::new();
+      encode_key_part(&mut buf, value, true, false);
+      buf
+    };
+
+    let groups: Vec<Vec<KeyValue>> = vec![
+      vec![KeyValue::Bool(false), KeyValue::Bool(true)],
+      vec![
+        KeyValue::Int(i32::MIN), KeyValue::Int(-1), KeyValue::Int(0), KeyValue::Int(1),
+        KeyValue::Int(i32::MAX),
+      ],
+      vec![
+        KeyValue::BigInt(i64::MIN), KeyValue::BigInt(-1), KeyValue::BigInt(0),
+        KeyValue::BigInt(1), KeyValue::BigInt(i64::MAX),
+      ],
+      vec![
+        KeyValue::Float(f32::NEG_INFINITY), KeyValue::Float(-1.5), KeyValue::Float(-0.0),
+        KeyValue::Float(0.0), KeyValue::Float(f32::MIN_POSITIVE), KeyValue::Float(f32::MAX),
+        KeyValue::Float(f32::INFINITY), KeyValue::Float(f32::NAN),
+      ],
+      vec![
+        KeyValue::Double(f64::NEG_INFINITY), KeyValue::Double(-1.5), KeyValue::Double(-0.0),
+        KeyValue::Double(0.0), KeyValue::Double(f64::MIN_POSITIVE), KeyValue::Double(f64::MAX),
+        KeyValue::Double(f64::INFINITY), KeyValue::Double(f64::NAN),
+      ],
+      vec![
+        KeyValue::Text(""), KeyValue::Text("\0"), KeyValue::Text("a"), KeyValue::Text("a\0"),
+        KeyValue::Text("ab"), KeyValue::Text("b"), KeyValue::Text("é"), KeyValue::Text("日本"),
+      ],
+    ];
+
+    for values in &groups {
+      for a in values {
+        for b in values {
+          let expected = cmp_key_values(*a, *b);
+          let context = format!("{:?} and {:?}", a, b);
+          assert_eq!(encode(*a).cmp(&encode(*b)), expected, "key order of {}", context);
+          assert_eq!(cmp_key_values(*b, *a), expected.reverse(), "symmetry of {}", context);
+          let (l, r) = (literal(a), literal(b));
+          let op = |make: fn(Rc<Expression>, Rc<Expression>) -> Expression| {
+            eval_bool(make(Rc::new(l.clone()), Rc::new(r.clone())))
+          };
+          assert_eq!(op(Expression::Equals), expected == Ordering::Equal, "= {}", context);
+          assert_eq!(op(Expression::NotEquals), expected != Ordering::Equal, "<> {}", context);
+          assert_eq!(op(Expression::LessThan), expected == Ordering::Less, "< {}", context);
+          assert_eq!(
+            op(Expression::LessThanEquals), expected != Ordering::Greater, "<= {}", context
+          );
+          assert_eq!(op(Expression::GreaterThan), expected == Ordering::Greater, "> {}", context);
+          assert_eq!(
+            op(Expression::GreaterThanEquals), expected != Ordering::Less, ">= {}", context
+          );
+        }
+      }
+    }
   }
 }
 
