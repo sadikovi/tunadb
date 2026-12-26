@@ -409,8 +409,10 @@ impl Set {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::collections::BTreeMap;
+  use rand::prelude::*;
   use crate::storage::cache::{NoPageCache, PageCache};
-  use crate::storage::smgr::StorageManager;
+  use crate::storage::smgr::{StorageManager, tests::with_tmp_file};
 
   fn get_block_mngr() -> Rc<RefCell<dyn BlockManager>> {
     let mngr = StorageManager::builder().as_mem(0).with_page_size(256).build();
@@ -1271,6 +1273,181 @@ mod tests {
       with_txn(cache.clone(), |txn| {
         let mut set = get_set(&txn, b"table").unwrap();
         assert_read_test_iter(&mut set.list(None, None), 0..500);
+      });
+    }
+  }
+
+  //==================
+  // Randomized test
+  //==================
+
+  // Applies random operations to two sets and to a model of them, and checks that both have the
+  // same data: in the reads, in the iterators that are open while the sets change, and after commit
+  // and rollback. At the end it checks that no pages have been leaked.
+  //
+  // The seeds are fixed, so the test is the same in every run. A failure prints the seed, run
+  // `random_ops_test(seed, ..)` with that seed only to debug it.
+
+  const RANDOM_SETS: [&[u8]; 2] = [b"set 1", b"set 2"];
+
+  // Expected data of a set.
+  type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+  // Iterator over a set and the rows that it must still return.
+  struct RandomIter {
+    actual: btree::BTreeIter,
+    expected: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+  }
+
+  impl RandomIter {
+    // Checks up to `n` of the next rows, or the end of the iterator.
+    fn check(&mut self, n: usize, seed: u64) {
+      for _ in 0..n {
+        let expected = self.expected.next();
+        let is_done = expected.is_none();
+        assert!(self.actual.next() == expected, "iterator returned a wrong row, seed {}", seed);
+        if is_done {
+          return;
+        }
+      }
+    }
+  }
+
+  // Returns a random key out of `num_keys`. Some of the keys are large and take overflow pages.
+  fn random_key(rng: &mut StdRng, num_keys: u32) -> Vec<u8> {
+    let id = rng.gen_range(0..num_keys);
+    let mut key = id.to_be_bytes().to_vec();
+    if id % 7 == 0 {
+      key.resize(400, id as u8);
+    }
+    key
+  }
+
+  // Returns a random value. Some of the values are large and take overflow pages.
+  fn random_value(rng: &mut StdRng) -> Vec<u8> {
+    let len = if rng.gen_bool(0.1) { rng.gen_range(300..1500) } else { rng.gen_range(0..20) };
+    vec![rng.gen::<u8>(); len]
+  }
+
+  // Applies random operations to the sets and the models in one transaction.
+  fn random_ops(txn: &TransactionRef, models: &mut [Model], rng: &mut StdRng, seed: u64) {
+    let mut sets: Vec<Set> = RANDOM_SETS.iter()
+      .map(|id| get_set(txn, id).unwrap_or_else(|| create_set(txn, id).unwrap()))
+      .collect();
+    let mut iters: Vec<RandomIter> = Vec::new();
+    // A small number of keys updates the same pages many times, a large one builds a deep btree.
+    let num_keys = *[20, 200, 1000].choose(rng).unwrap();
+
+    for _ in 0..rng.gen_range(1..400) {
+      let i = rng.gen_range(0..sets.len());
+      let (set, model) = (&mut sets[i], &mut models[i]);
+      let key = random_key(rng, num_keys);
+      match rng.gen_range(0..1000) {
+        0..=499 => {
+          let value = random_value(rng);
+          set.put(&key, &value);
+          model.insert(key, value);
+        },
+        500..=849 => {
+          set.del(&key);
+          model.remove(&key);
+        },
+        850..=851 => {
+          set.truncate();
+          model.clear();
+        },
+        852..=899 => assert!(set.get(&key).as_ref() == model.get(&key), "get, seed {}", seed),
+        900..=939 if iters.len() < 4 => {
+          let expected: Vec<_> = model.clone().into_iter().collect();
+          iters.push(RandomIter {
+            actual: set.list(None, None),
+            expected: expected.into_iter(),
+          });
+        },
+        940..=979 if !iters.is_empty() => {
+          iters.choose_mut(rng).unwrap().check(20, seed);
+        },
+        980..=999 if !iters.is_empty() => {
+          let pos = rng.gen_range(0..iters.len());
+          iters.swap_remove(pos);
+        },
+        _ => {},
+      }
+    }
+    // Some of the iterators are still open at the end of the transaction.
+    if rng.gen_bool(0.5) {
+      iters.iter_mut().for_each(|iter| iter.check(usize::MAX, seed));
+    }
+  }
+
+  // Runs random transactions. `open` returns the block manager, it is called again to reopen the
+  // storage if `is_disk` is true.
+  fn random_ops_test<F>(seed: u64, is_disk: bool, open: F)
+      where F: Fn() -> Rc<RefCell<dyn BlockManager>> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut cache = open();
+    let mut committed = vec![Model::new(); RANDOM_SETS.len()];
+
+    for _ in 0..12 {
+      let mut mngr = TransactionManager::new(cache.clone());
+      let txn = mngr.create_txn().unwrap();
+      let mut models = committed.clone();
+      random_ops(&txn, &mut models, &mut rng, seed);
+      if rng.gen_bool(0.6) {
+        txn.borrow_mut().commit();
+        committed = models;
+      } else {
+        txn.borrow_mut().rollback();
+      }
+      drop(txn);
+      drop(mngr);
+
+      if is_disk && rng.gen_bool(0.3) {
+        drop(cache); // releases the lock on the file
+        cache = open();
+      }
+
+      with_txn(cache.clone(), |txn| {
+        for (id, model) in RANDOM_SETS.iter().zip(&committed) {
+          let actual: Model = match get_set(&txn, id) {
+            Some(mut set) => set.list(None, None).collect(),
+            None => Model::new(),
+          };
+          assert!(actual == *model, "wrong data after the transaction, seed {}", seed);
+        }
+      });
+    }
+
+    // Without the sets there must be no pages in use.
+    with_txn(cache.clone(), |txn| {
+      for id in RANDOM_SETS {
+        if let Some(set) = get_set(&txn, id) {
+          drop_set(&txn, set);
+        }
+      }
+      txn.borrow_mut().commit();
+    });
+    let stats = cache.borrow().stats();
+    assert_eq!(stats.num_pages, stats.num_free_pages, "leaked pages, seed {}", seed);
+  }
+
+  #[test]
+  fn test_txn_random_ops_in_memory() {
+    for seed in 0..8 {
+      for cache in get_read_test_block_mngrs() {
+        random_ops_test(seed, false, || cache.clone());
+      }
+    }
+  }
+
+  #[test]
+  fn test_txn_random_ops_on_disk() {
+    for seed in 0..8 {
+      with_tmp_file(|path| {
+        random_ops_test(seed, true, || {
+          let mngr = StorageManager::builder().as_disk(path).with_page_size(256).build();
+          Rc::new(RefCell::new(PageCache::new(16 * 256, mngr)))
+        });
       });
     }
   }
