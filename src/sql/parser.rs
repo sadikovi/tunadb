@@ -6,6 +6,11 @@ use crate::sql::plan::{Expression, JoinType, LogicalPlan, SortKey};
 use crate::sql::scanner::{Scanner, Token, TokenType};
 use crate::sql::types::{Field, Fields, Type};
 
+// Maximum nesting of expressions, subqueries, etc. in a statement. The parser and all of the steps
+// after it are recursive, so the nesting is limited to avoid a stack overflow.
+// Chains of operators such as `a OR b OR c` are not nested and can be longer than this.
+const MAX_NESTING_DEPTH: usize = 200;
+
 // Returns the name of an identifier from the raw text of its token.
 // A quoted identifier ("My Col") keeps its case and loses the quotes, and a doubled quote
 // inside it ("a "" b") stands for a single quote. A bare identifier is case-insensitive and
@@ -23,6 +28,7 @@ pub struct Parser<'a> {
   sql: &'a str,
   scanner: Scanner<'a>,
   current: Token,
+  depth: usize, // current nesting depth
 }
 
 impl<'a> Parser<'a> {
@@ -43,6 +49,12 @@ impl<'a> Parser<'a> {
   #[inline]
   fn advance(&mut self) -> Res<()> {
     self.current = self.scanner.next_token();
+    self.check_error_token()
+  }
+
+  // Returns an error if the current token is an error token.
+  #[inline]
+  fn check_error_token(&self) -> Res<()> {
     // Check if we could not parse the token. In this case, we always return an error regardless
     // of where we are in the parsing.
     if self.current.token_type() == TokenType::ERROR {
@@ -77,6 +89,24 @@ impl<'a> Parser<'a> {
     }
   }
 
+  // Methods that can be called recursively call `enter()` before the recursion and `leave()` after
+  // it, which limits the nesting depth. There is no need to call `leave()` when returning an error,
+  // because parsing stops at the first one.
+  #[inline]
+  fn enter(&mut self) -> Res<()> {
+    if self.depth >= MAX_NESTING_DEPTH {
+      let msg = format!("Exceeded the maximum nesting depth of {}", MAX_NESTING_DEPTH);
+      return Err(self.error_at(&self.current, &msg));
+    }
+    self.depth += 1;
+    Ok(())
+  }
+
+  #[inline]
+  fn leave(&mut self) {
+    self.depth -= 1;
+  }
+
   // Returns parse error with a custom message and context.
   #[inline]
   fn error_at(&self, token: &Token, msg: &str) -> Error {
@@ -84,6 +114,8 @@ impl<'a> Parser<'a> {
     let context_prefix = format!("Line {}: ", token.line_num() + 1);
     let context = &self.sql[token.line_pos()..token.pos() + token.len()];
     let context_len = context.find('\n').unwrap_or(context.len());
+    // Offset of the token within the line, in characters.
+    let offset = self.sql[token.line_pos()..token.pos()].chars().count();
 
     let full_msg = format!(
       concat!(
@@ -98,7 +130,7 @@ impl<'a> Parser<'a> {
         "{7:^>8$}", // cursor label
       ),
       // Relative position to the beginning of the token, 1-based.
-      token.pos() - token.line_pos() + 1,
+      offset + 1,
       // Line number of the beginning of the token, 1-based.
       token.line_num() + 1,
       // User-provided message.
@@ -107,7 +139,7 @@ impl<'a> Parser<'a> {
       context_prefix,
       &context[..context_len],
       "-",
-      context_prefix.len() + token.pos() - token.line_pos(),
+      context_prefix.len() + offset,
       "^",
       3,
     );
@@ -235,7 +267,18 @@ impl<'a> Parser<'a> {
         }
       }
 
+      // Only digits: this is an integer that is too large, not a DOUBLE.
+      if value.bytes().all(|c| c.is_ascii_digit()) {
+        let msg = format!("Integer '{}' is out of range for BIGINT", value);
+        return Err(self.error_at(&self.current, &msg));
+      }
+
       if let Ok(double_value) = value.parse::<f64>() {
+        // Parsing returns infinity for a number that is too large.
+        if double_value.is_infinite() {
+          let msg = format!("Number '{}' is out of range for DOUBLE", value);
+          return Err(self.error_at(&self.current, &msg));
+        }
         self.advance()?;
         return Ok(Expression::LiteralDouble(double_value));
       }
@@ -284,10 +327,16 @@ impl<'a> Parser<'a> {
   fn unary(&mut self) -> Res<Expression> {
     if self.matches(TokenType::MINUS)? {
       // Call unary again to handle "--1" and "-+1".
-      Ok(Expression::UnaryMinus(Rc::new(self.unary()?)))
+      self.enter()?;
+      let child = self.unary()?;
+      self.leave();
+      Ok(Expression::UnaryMinus(Rc::new(child)))
     } else if self.matches(TokenType::PLUS)? {
       // Call unary again to handle "++1" and "+-1".
-      Ok(Expression::UnaryPlus(Rc::new(self.unary()?)))
+      self.enter()?;
+      let child = self.unary()?;
+      self.leave();
+      Ok(Expression::UnaryPlus(Rc::new(child)))
     } else {
       self.primary()
     }
@@ -394,7 +443,10 @@ impl<'a> Parser<'a> {
   #[inline]
   fn logical_not(&mut self) -> Res<Expression> {
     if self.matches(TokenType::NOT)? {
-      Ok(Expression::Not(Rc::new(self.logical_not()?)))
+      self.enter()?;
+      let child = self.logical_not()?;
+      self.leave();
+      Ok(Expression::Not(Rc::new(child)))
     } else {
       self.comparison()
     }
@@ -414,7 +466,10 @@ impl<'a> Parser<'a> {
 
   #[inline]
   fn expression(&mut self) -> Res<Expression> {
-    self.logical_or()
+    self.enter()?;
+    let expr = self.logical_or()?;
+    self.leave();
+    Ok(expr)
   }
 
   //============
@@ -563,9 +618,9 @@ impl<'a> Parser<'a> {
     //   (Subquery)
     //   Table reference
     if self.matches(TokenType::PAREN_LEFT)? {
-      self.matches(TokenType::SELECT)?;
+      self.consume(TokenType::SELECT, "Expected SELECT in a subquery")?;
       let plan = self.select_statement()?;
-      self.matches(TokenType::PAREN_RIGHT)?;
+      self.consume(TokenType::PAREN_RIGHT, "Expected ')' to close the subquery")?;
       let alias = self.optional_alias()?;
       Ok(LogicalPlan::UnresolvedSubquery(alias, Rc::new(plan)))
     } else {
@@ -640,6 +695,7 @@ impl<'a> Parser<'a> {
 
   #[inline]
   fn select_statement(&mut self) -> Res<LogicalPlan> {
+    self.enter()?;
     // Parse the list of columns for projection.
     let expressions = self.expression_list()?;
 
@@ -689,6 +745,7 @@ impl<'a> Parser<'a> {
       plan = self.limit_statement(plan)?;
     }
 
+    self.leave();
     Ok(plan)
   }
 
@@ -880,7 +937,9 @@ impl<'a> Parser<'a> {
       }
     } else if self.matches(TokenType::EXPLAIN)? {
       let extended = self.matches(TokenType::EXTENDED)?;
+      self.enter()?;
       let inner = Rc::new(self.statement()?);
+      self.leave();
       stmt = Some(LogicalPlan::UnresolvedExplain(extended, inner.clone(), inner))
     } else if self.matches(TokenType::INSERT)? {
       stmt = Some(self.insert_statement()?);
@@ -932,7 +991,9 @@ pub fn parse(sql: &str) -> Res<Vec<LogicalPlan>> {
     sql: sql,
     scanner: scanner,
     current: token,
+    depth: 0,
   };
+  parser.check_error_token()?;
 
   let mut plans = Vec::new();
 
@@ -979,6 +1040,109 @@ pub mod tests {
   #[should_panic(expected = "Unsupported token ';'")]
   fn test_parser_empty_query_semicolon() {
     assert_plan(";", empty());
+  }
+
+  // Asserts that the query cannot be parsed and that the error contains the message.
+  fn assert_parse_error(query: &str, expected: &str) {
+    match parse(query) {
+      Err(Error::SQLParseError(ref msg)) => {
+        assert!(msg.contains(expected), "error {:?} does not contain {:?}", msg, expected);
+      },
+      other => panic!("Expected a parse error for {:?}, got {:?}", query, other),
+    }
+  }
+
+  #[test]
+  fn test_parser_illegal_non_ascii_character() {
+    assert_parse_error("é", "Illegal character");
+    assert_parse_error("select 日本", "Illegal character");
+    assert_parse_error("select 1 as 😀 from t", "Illegal character");
+    // The cursor is aligned by characters, not bytes.
+    assert_parse_error(
+      "select 'éé' é",
+      concat!(
+        "near the position 13 (line 1):\n",
+        "  Illegal character\n",
+        "\n",
+        "Line 1: select 'éé' é\n",
+        "--------------------^^^"
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_error_in_first_token() {
+    assert_parse_error("'abc", "Unterminated string");
+    assert_parse_error("\"abc", "Unterminated identifier");
+  }
+
+  #[test]
+  fn test_parser_integer_out_of_range() {
+    assert_plan("select 9223372036854775807", select(vec![bigint(i64::MAX)]));
+    assert_parse_error(
+      "select 9223372036854775808",
+      "Integer '9223372036854775808' is out of range for BIGINT"
+    );
+    assert_parse_error("select 99999999999999999999", "is out of range for BIGINT");
+    assert_plan(
+      "select 99999999999999999999.0, 1e20",
+      select(vec![double(1e20), double(1e20)])
+    );
+  }
+
+  #[test]
+  fn test_parser_double_out_of_range() {
+    assert_plan("select 1.7976931348623157e308", select(vec![double(f64::MAX)]));
+    assert_parse_error("select 1e999", "Number '1e999' is out of range for DOUBLE");
+    assert_parse_error("select -1.5e309", "Number '1.5e309' is out of range for DOUBLE");
+  }
+
+  #[test]
+  fn test_parser_malformed_subquery() {
+    assert_parse_error("select * from (a from t)", "Expected SELECT in a subquery");
+    assert_parse_error("select * from (t)", "Expected SELECT in a subquery");
+    for query in [
+      "select * from (select a from t",
+      "select * from (select a from t;",
+      "select * from (select a from t where a > 1",
+      "select * from (select a from t join u on true",
+    ] {
+      assert_parse_error(query, "Expected ')' to close the subquery");
+    }
+  }
+
+  #[test]
+  fn test_parser_nesting_depth() {
+    let queries: Vec<fn(usize) -> String> = vec![
+      |n| format!("select {}1{}", "(".repeat(n), ")".repeat(n)),
+      |n| format!("select {}1", "- ".repeat(n)),
+      |n| format!("select {}1", "+ ".repeat(n)),
+      |n| format!("select {}true", "not ".repeat(n)),
+      |n| format!("select {}1{}", "f(".repeat(n), ")".repeat(n)),
+      |n| format!("select {}1{}", "cast(".repeat(n), " as int)".repeat(n)),
+      |n| format!("select {}1{}", "case when true then ".repeat(n), " end".repeat(n)),
+      |n| format!("select * from {}t{}", "(select * from ".repeat(n), ")".repeat(n)),
+      |n| format!("{}select 1", "explain ".repeat(n)),
+    ];
+    // Test threads have a small stack, which is not enough for the frames of a debug build.
+    let test = move || {
+      for query in queries {
+        // The outermost SELECT and its expressions take two levels.
+        assert!(parse(&query(MAX_NESTING_DEPTH - 2)).is_ok());
+        for depth in [MAX_NESTING_DEPTH + 1, 100_000] {
+          assert_parse_error(&query(depth), "Exceeded the maximum nesting depth of 200");
+        }
+      }
+      // The depth is about nesting, not about the number of expressions.
+      let list = vec!["(1)"; MAX_NESTING_DEPTH * 2].join(", ");
+      assert!(parse(&format!("select {}", list)).is_ok());
+      // Chains of operators are not nested either.
+      for operator in [" or ", " and ", " + ", " * ", " || "] {
+        let chain = vec!["a"; MAX_NESTING_DEPTH * 5].join(operator);
+        assert!(parse(&format!("select * from t where {}", chain)).is_ok());
+      }
+    };
+    std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(test).unwrap().join().unwrap();
   }
 
   #[test]

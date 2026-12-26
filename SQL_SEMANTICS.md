@@ -314,7 +314,7 @@ An integer literal that fits in `i32` range is parsed as `INT`. One that require
 
 ### 10.2 Float literals
 
-Any literal containing a decimal point or exponent (`1.0`, `1e3`, `1.5e-2`) is parsed as `DOUBLE`. There is no implicit `FLOAT` literal. To produce a `FLOAT` value, use an explicit cast:
+Any literal containing a decimal point or exponent (`1.0`, `1e3`, `1.5e-2`) is parsed as `DOUBLE`. A value that is too large for a `DOUBLE`, such as `1e999`, is a parse error. There is no implicit `FLOAT` literal. To produce a `FLOAT` value, use an explicit cast:
 
 ```sql
 CAST(1.0 AS FLOAT)

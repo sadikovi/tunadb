@@ -585,7 +585,13 @@ impl<'a> Scanner<'a> {
         },
         b'\'' => return self.string(),
         b'"' => return self.escaped_identifier(),
-        _ => return self.error_token(ERROR_ILLEGAL_CHARACTER),
+        _ => {
+          // The token must cover the whole character, move over the rest of its UTF-8 bytes.
+          while !self.done() && self.peek() & 0xC0 == 0x80 {
+            self.advance();
+          }
+          return self.error_token(ERROR_ILLEGAL_CHARACTER);
+        },
       }
     }
   }
