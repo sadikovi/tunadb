@@ -1482,3 +1482,87 @@ fn test_insert_values_multiple_columns_reordered() {
     &[&[Val::BigInt(10), Val::Int(1)], &[Val::BigInt(5000000000), Val::Int(2)]]
   );
 }
+
+//=============================
+// Quoted identifiers (13.2)
+//=============================
+
+#[test]
+fn test_quoted_identifier_column_keeps_case() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (\"MyCol\" INT, \"my col\" INT, plain INT)");
+  query(&mut db, "INSERT INTO t VALUES (1, 2, 3)");
+  let rows = query(&mut db, "SELECT \"MyCol\", \"my col\", PLAIN, \"plain\" FROM t");
+  assert_rows(&rows, &[&[Val::Int(1), Val::Int(2), Val::Int(3), Val::Int(3)]]);
+  // The stored names have no quotes.
+  let rows = query(&mut db, "DESCRIBE t");
+  assert_rows(&rows, &[
+    &[
+      Val::Text("default"), Val::Text("t"), Val::Text("MyCol"),
+      Val::Text("INT"), Val::Text("YES"), Val::Text("NO"),
+    ],
+    &[
+      Val::Text("default"), Val::Text("t"), Val::Text("my col"),
+      Val::Text("INT"), Val::Text("YES"), Val::Text("NO"),
+    ],
+    &[
+      Val::Text("default"), Val::Text("t"), Val::Text("plain"),
+      Val::Text("INT"), Val::Text("YES"), Val::Text("NO"),
+    ],
+    &[
+      Val::Text("default"), Val::Text("t"), Val::Text("_rowid_"),
+      Val::Text("BIGINT"), Val::Text("NO"), Val::Text("YES"),
+    ],
+  ]);
+}
+
+#[test]
+fn test_quoted_identifier_is_case_sensitive() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (\"MyCol\" INT)");
+  // A bare identifier is folded to lowercase, so it does not match "MyCol".
+  query_err(&mut db, "SELECT MyCol FROM t", "Unknown expressions found");
+  query_err(&mut db, "SELECT \"MYCOL\" FROM t", "Unknown expressions found");
+  query_err(&mut db, "SELECT \"mycol\" FROM t", "Unknown expressions found");
+}
+
+#[test]
+fn test_quoted_identifier_table_alias_and_qualifier() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE \"MyTable\" (a INT)");
+  query(&mut db, "INSERT INTO \"MyTable\" VALUES (7)");
+  let rows = query(&mut db, "SELECT a FROM \"MyTable\"");
+  assert_rows(&rows, &[&[Val::Int(7)]]);
+  query_err(&mut db, "SELECT a FROM mytable", "default.mytable does not exist");
+  let rows = query(&mut db, "SELECT \"MyTable\".a AS \"Out Name\" FROM \"MyTable\"");
+  assert_rows(&rows, &[&[Val::Int(7)]]);
+  query_err(&mut db, "SELECT mytable.a FROM \"MyTable\"", "Unknown expressions found");
+  // The alias of a subquery is a quoted identifier too.
+  let rows = query(&mut db, "SELECT \"S\".a FROM (SELECT a FROM \"MyTable\") \"S\"");
+  assert_rows(&rows, &[&[Val::Int(7)]]);
+  query(&mut db, "DROP TABLE \"MyTable\"");
+  query_err(&mut db, "SELECT a FROM \"MyTable\"", "does not exist");
+}
+
+#[test]
+fn test_quoted_identifier_insert_column_list() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (\"A\" INT, b INT)");
+  query(&mut db, "INSERT INTO t (b, \"A\") VALUES (2, 1)");
+  let rows = query(&mut db, "SELECT \"A\", b FROM t");
+  assert_rows(&rows, &[&[Val::Int(1), Val::Int(2)]]);
+  query_err(&mut db, "INSERT INTO t (a) VALUES (1)", "a");
+}
+
+#[test]
+fn test_quoted_identifier_schema() {
+  let mut db = setup();
+  query(&mut db, "CREATE SCHEMA \"MySchema\"");
+  query(&mut db, "CREATE TABLE \"MySchema\".t (a INT)");
+  query(&mut db, "INSERT INTO \"MySchema\".t VALUES (1)");
+  let rows = query(&mut db, "SELECT a FROM \"MySchema\".t");
+  assert_rows(&rows, &[&[Val::Int(1)]]);
+  query_err(&mut db, "SELECT a FROM myschema.t", "myschema");
+  query(&mut db, "DROP SCHEMA \"MySchema\" CASCADE");
+}
+

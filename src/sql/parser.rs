@@ -6,38 +6,16 @@ use crate::sql::plan::{Expression, JoinType, LogicalPlan, SortKey};
 use crate::sql::scanner::{Scanner, Token, TokenType};
 use crate::sql::types::{Field, Fields, Type};
 
-// Returns true if the value is a singl-word identifier, i.e. not the escaped identifier.
-fn is_single_word_identifier(value: &str) -> bool {
-  for &b in value.as_bytes() {
-    let is_single_word =
-      b >= b'0' && b <= b'9' ||
-      b == b'_' ||
-      b >= b'A' && b <= b'Z' ||
-      b >= b'a' && b <= b'z';
-    if !is_single_word {
-      return false;
-    }
-  }
-
-  true
-}
-
-// Returns normalised identifier.
-fn str_to_norm_identifier(value: &str) -> String {
-  if is_single_word_identifier(value) {
-    value.to_lowercase()
+// Returns the name of an identifier from the raw text of its token.
+// A quoted identifier ("My Col") keeps its case and loses the quotes, and a doubled quote
+// inside it ("a "" b") stands for a single quote. A bare identifier is case-insensitive and
+// is normalised to lowercase.
+fn identifier_name(raw: &str) -> String {
+  if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+    raw[1..raw.len() - 1].replace("\"\"", "\"")
   } else {
-    value.to_string()
+    raw.to_lowercase()
   }
-}
-
-// Returns normalised identifier or self if no changes are needed.
-fn string_to_norm_identifier(mut value: String) -> String {
-  if is_single_word_identifier(&value) {
-    value.make_ascii_lowercase();
-  }
-
-  value
 }
 
 // Parser for the SQL queries.
@@ -210,21 +188,7 @@ impl<'a> Parser<'a> {
       loop {
         let token = self.consume(TokenType::IDENTIFIER, "Expected identifier")?;
 
-        let mut part = String::new();
-        let mut last_char = '"'; // removes the first double quote.
-        for c in token.value(&self.sql).chars() {
-          if c == '"' && last_char == c {
-            // Reset to avoid removal of the next, non-paired, double quote.
-            last_char = '\0';
-          } else {
-            part.push(c);
-            last_char = c;
-          }
-        }
-        if last_char == '"' {
-          part.pop(); // removes the last double quote.
-        }
-        parts.push(string_to_norm_identifier(part));
+        parts.push(identifier_name(token.value(&self.sql)));
 
         if !self.matches(TokenType::DOT)? {
           let identifier_name = parts.pop().expect("Identifier should have at least one part");
@@ -460,13 +424,13 @@ impl<'a> Parser<'a> {
 
       Ok(
         (
-          Some(Rc::new(str_to_norm_identifier(part1_token.value(&self.sql)))),
-          Rc::new(str_to_norm_identifier(part2_token.value(&self.sql)))
+          Some(Rc::new(identifier_name(part1_token.value(&self.sql)))),
+          Rc::new(identifier_name(part2_token.value(&self.sql)))
         )
       )
     } else {
       // We have [table] with the current schema.
-      Ok((None, Rc::new(str_to_norm_identifier(part1_token.value(&self.sql)))))
+      Ok((None, Rc::new(identifier_name(part1_token.value(&self.sql)))))
     }
   }
 
@@ -475,12 +439,12 @@ impl<'a> Parser<'a> {
   #[inline]
   fn optional_alias(&mut self) -> Res<Option<Rc<String>>> {
     if self.check(TokenType::IDENTIFIER) {
-      let value = str_to_norm_identifier(self.current.value(&self.sql));
+      let value = identifier_name(self.current.value(&self.sql));
       self.advance()?;
       Ok(Some(Rc::new(value)))
     } else if self.matches(TokenType::AS)? {
       let token = self.consume(TokenType::IDENTIFIER, "Expected an identifier after AS")?;
-      let value = str_to_norm_identifier(token.value(&self.sql));
+      let value = identifier_name(token.value(&self.sql));
       Ok(Some(Rc::new(value)))
     } else {
       // There is no alias.
@@ -724,7 +688,7 @@ impl<'a> Parser<'a> {
     if self.matches(TokenType::PAREN_LEFT)? {
       loop {
         let col_name = self.consume(TokenType::IDENTIFIER, "Expected column name")?;
-        columns.push(str_to_norm_identifier(col_name.value(&self.sql)));
+        columns.push(identifier_name(col_name.value(&self.sql)));
 
         if self.matches(TokenType::COMMA)? {
           // Continue parsing identifiers.
@@ -810,7 +774,7 @@ impl<'a> Parser<'a> {
   fn create_schema_statement(&mut self) -> Res<LogicalPlan> {
     let token = self.consume(TokenType::IDENTIFIER, "Expected schema identifier")?;
     Ok(
-      LogicalPlan::UnresolvedCreateSchema(Rc::new(str_to_norm_identifier(token.value(&self.sql))))
+      LogicalPlan::UnresolvedCreateSchema(Rc::new(identifier_name(token.value(&self.sql))))
     )
   }
 
@@ -835,7 +799,7 @@ impl<'a> Parser<'a> {
       }
 
       fields.push(
-        Field::new(str_to_norm_identifier(col_name.value(&self.sql)), col_type, col_nullable)
+        Field::new(identifier_name(col_name.value(&self.sql)), col_type, col_nullable)
       );
 
       if self.matches(TokenType::COMMA)? {
@@ -856,7 +820,7 @@ impl<'a> Parser<'a> {
     let is_cascade = self.matches(TokenType::CASCADE)?;
     Ok(
       LogicalPlan::UnresolvedDropSchema(
-        Rc::new(str_to_norm_identifier(token.value(&self.sql))),
+        Rc::new(identifier_name(token.value(&self.sql))),
         is_cascade
       )
     )
@@ -872,7 +836,7 @@ impl<'a> Parser<'a> {
   fn show_tables_statement(&mut self) -> Res<LogicalPlan> {
     let schema_name = if self.matches(TokenType::IN)? {
       let token = self.consume(TokenType::IDENTIFIER, "Expected schema identifier")?;
-      Some(Rc::new(str_to_norm_identifier(token.value(&self.sql))))
+      Some(Rc::new(identifier_name(token.value(&self.sql))))
     } else {
       None
     };
@@ -1111,26 +1075,86 @@ pub mod tests {
 
   #[test]
   fn test_parser_expressions_identifier_functions() {
-    // Escaped identifier values.
-    assert_eq!(str_to_norm_identifier(""), "".to_string());
-    assert_eq!(str_to_norm_identifier("_"), "_".to_string());
-    assert_eq!(str_to_norm_identifier("01234"), "01234".to_string());
-    assert_eq!(str_to_norm_identifier("abc def"), "abc def".to_string());
-    assert_eq!(str_to_norm_identifier("ABC DEF"), "ABC DEF".to_string());
-    assert_eq!(str_to_norm_identifier("_123"), "_123".to_string());
-    assert_eq!(str_to_norm_identifier("_abc"), "_abc".to_string());
-    assert_eq!(str_to_norm_identifier("1abc"), "1abc".to_string());
-    assert_eq!(str_to_norm_identifier(" abc"), " abc".to_string());
+    // Quoted identifiers lose the quotes and keep their case.
+    assert_eq!(identifier_name("\"\""), "".to_string());
+    assert_eq!(identifier_name("\"MyCol\""), "MyCol".to_string());
+    assert_eq!(identifier_name("\"ABC\""), "ABC".to_string());
+    assert_eq!(identifier_name("\"abc\""), "abc".to_string());
+    assert_eq!(identifier_name("\"ABC DEF\""), "ABC DEF".to_string());
+    assert_eq!(identifier_name("\" abc\""), " abc".to_string());
+    assert_eq!(identifier_name("\"a.b\""), "a.b".to_string());
+    // A doubled quote stands for one quote.
+    assert_eq!(identifier_name("\"a \"\" b\""), "a \" b".to_string());
+    assert_eq!(identifier_name("\"ab\"\"\""), "ab\"".to_string());
+    assert_eq!(identifier_name("\"\"\"\""), "\"".to_string());
+    assert_eq!(identifier_name("\"\"\"a\"\"\""), "\"a\"".to_string());
 
-    // Single-word identifiers.
-    assert_eq!(str_to_norm_identifier("summary"), "summary".to_string());
-    assert_eq!(str_to_norm_identifier("SUMMARY"), "summary".to_string());
-    assert_eq!(str_to_norm_identifier("SuMmArY"), "summary".to_string());
-    assert_eq!(str_to_norm_identifier("s123456"), "s123456".to_string());
-    assert_eq!(str_to_norm_identifier("S123456"), "s123456".to_string());
-    assert_eq!(str_to_norm_identifier("S1_2_3_4"), "s1_2_3_4".to_string());
-    assert_eq!(str_to_norm_identifier("aBcDeF_123"), "abcdef_123".to_string());
-    assert_eq!(str_to_norm_identifier("S"), "s".to_string());
+    // Bare identifiers are case-insensitive.
+    assert_eq!(identifier_name("_"), "_".to_string());
+    assert_eq!(identifier_name("01234"), "01234".to_string());
+    assert_eq!(identifier_name("_123"), "_123".to_string());
+    assert_eq!(identifier_name("1abc"), "1abc".to_string());
+    assert_eq!(identifier_name("summary"), "summary".to_string());
+    assert_eq!(identifier_name("SUMMARY"), "summary".to_string());
+    assert_eq!(identifier_name("SuMmArY"), "summary".to_string());
+    assert_eq!(identifier_name("S1_2_3_4"), "s1_2_3_4".to_string());
+    assert_eq!(identifier_name("aBcDeF_123"), "abcdef_123".to_string());
+    assert_eq!(identifier_name("S"), "s".to_string());
+  }
+
+  #[test]
+  fn test_parser_quoted_identifier_keeps_case() {
+    assert_plan(
+      "select \"MyCol\", MyCol, \"MYCOL\", \"mycol\" from \"MyTable\" \"T\"",
+      project(
+        vec![identifier("MyCol"), identifier("mycol"), identifier("MYCOL"), identifier("mycol")],
+        from(None, "MyTable", Some("T"))
+      )
+    );
+    assert_plan(
+      "select \"T\".\"A\", \"S\".\"T\".\"A\" as \"Out\" from \"S\".\"T\"",
+      project(
+        vec![
+          qualified_identifier(vec!["T"], "A"),
+          alias(qualified_identifier(vec!["S", "T"], "A"), "Out"),
+        ],
+        from(Some("S"), "T", None)
+      )
+    );
+  }
+
+  #[test]
+  fn test_parser_quoted_identifier_in_statements() {
+    assert_plan("create schema \"MySchema\"", create_schema("MySchema"));
+    assert_plan("drop schema \"MySchema\" cascade", drop_schema("MySchema", true));
+    assert_plan(
+      "show tables in \"MySchema\"",
+      LogicalPlan::UnresolvedShowTables(Some(Rc::new("MySchema".to_string())))
+    );
+    assert_plan("drop table \"S\".\"T\"", drop_table(Some("S"), "T"));
+    assert_plan(
+      "create table \"T\" (\"MyCol\" int, \"my col\" text not null, plain int)",
+      create_table(
+        None,
+        "T",
+        Fields::new(
+          vec![
+            Field::new("MyCol".to_string(), Type::INT, true),
+            Field::new("my col".to_string(), Type::TEXT, false),
+            Field::new("plain".to_string(), Type::INT, true),
+          ]
+        )
+      )
+    );
+    assert_plan(
+      "insert into t (\"A\", b) values (1, 2)",
+      insert_into_values(
+        None,
+        "t",
+        vec!["A".to_string(), "b".to_string()],
+        vec![vec![int(1), int(2)]]
+      )
+    );
   }
 
   #[test]
