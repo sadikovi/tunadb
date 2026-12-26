@@ -519,6 +519,8 @@ All aggregate functions ignore NULL argument values.
 
 An aggregate query without `GROUP BY` always returns exactly one row, even if there are no input rows: `COUNT` is 0 and the other aggregates are NULL. `HAVING` can remove that row. With `GROUP BY`, no input rows means no groups, so no output rows.
 
+A `SELECT` without `FROM` has one input row that has no columns, so `SELECT count(*)` is 1 and `SELECT max(5)` is 5. Aggregate functions are not allowed in a `VALUES` list.
+
 ### 17.6 ORDER BY and LIMIT
 
 `ORDER BY` of an aggregate query sorts the groups. A key is resolved in one of these ways:

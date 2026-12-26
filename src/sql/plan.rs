@@ -2027,7 +2027,7 @@ pub mod dsl {
     )
   }
 
-  // Returns an empty local relation with no rows.
+  // Returns a local relation with a single row that has no columns.
   pub fn empty() -> LogicalPlan {
     LogicalPlan::UnresolvedLocalRelation(Rc::new(vec![vec![]]))
   }
@@ -2077,6 +2077,11 @@ pub mod dsl {
 
   pub fn project(expressions: Vec<Expression>, child: LogicalPlan) -> LogicalPlan {
     LogicalPlan::UnresolvedProject(Rc::new(expressions), Rc::new(child))
+  }
+
+  // SELECT without FROM.
+  pub fn select(expressions: Vec<Expression>) -> LogicalPlan {
+    project(expressions, empty())
   }
 
   pub fn subquery(child: LogicalPlan, alias: Option<&str>) -> LogicalPlan {

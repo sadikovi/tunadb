@@ -1812,6 +1812,47 @@ fn test_aggregate_empty_input_without_group_by_is_one_row() {
 }
 
 #[test]
+fn test_aggregate_without_from() {
+  // Without FROM there is one input row.
+  let mut db = setup();
+  let rows = query(
+    &mut db,
+    "SELECT count(*), count(NULL), sum(2), avg(3), min('a') || 'b', max(1.5) + 1"
+  );
+  assert_rows(&rows, &[&[
+    Val::BigInt(1),
+    Val::BigInt(0),
+    Val::BigInt(2),
+    Val::Double(3.0),
+    Val::Text("ab"),
+    Val::Double(2.5),
+  ]]);
+
+  let rows = query(&mut db, "SELECT count(*) AS n ORDER BY n, sum(1) LIMIT 1");
+  assert_rows(&rows, &[&[Val::BigInt(1)]]);
+  let rows = query(&mut db, "SELECT q.n + 1 FROM (SELECT count(*) AS n) q");
+  assert_rows(&rows, &[&[Val::BigInt(2)]]);
+
+  query_err(&mut db, "SELECT count(a)", "Unknown expressions found");
+}
+
+#[test]
+fn test_aggregate_in_values_is_an_error() {
+  let mut db = setup();
+  query(&mut db, "CREATE TABLE t (a BIGINT)");
+  for sql in [
+    "INSERT INTO t VALUES (count(*))",
+    "INSERT INTO t VALUES (1), (max(2) + 1)",
+  ] {
+    query_err(&mut db, sql, "Aggregate functions are not allowed in VALUES");
+  }
+
+  query(&mut db, "INSERT INTO t SELECT count(*)");
+  let rows = query(&mut db, "SELECT a FROM t");
+  assert_rows(&rows, &[&[Val::BigInt(1)]]);
+}
+
+#[test]
 fn test_aggregate_empty_input_with_group_by_is_no_rows() {
   let mut db = setup_groups();
   let rows = query(&mut db, "SELECT k, count(*) FROM g WHERE i > 100 GROUP BY k");

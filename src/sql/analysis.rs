@@ -1154,6 +1154,11 @@ fn analysis_resolve_nodes(
       let mut output = Vec::new();
       for expr_row in expressions.as_slice() {
         let output_row = resolve_expressions(expr_row, &[])?;
+        if output_row.iter().any(|expr| expr.contains_aggregate()) {
+          return Err(
+            Error::SQLAnalysisError("Aggregate functions are not allowed in VALUES".to_string())
+          );
+        }
         output.push(output_row);
       }
       Ok(Some(LogicalPlan::LocalRelation(Rc::new(output))))
@@ -2568,7 +2573,7 @@ mod tests {
   fn test_analyse_order_by_without_from() {
     let (keys, child) = root_sort(analyse_sql("select 2 as x order by 1").unwrap());
     assert_eq!(keys.len(), 1);
-    assert!(matches!(child.as_ref(), LogicalPlan::LocalRelation(_)));
+    assert!(matches!(child.as_ref(), LogicalPlan::Project(_, _)));
   }
 
   // Returns the type, condition and children of the first Join in `sql`.

@@ -675,7 +675,9 @@ impl<'a> Parser<'a> {
         )
       }
     } else {
-      LogicalPlan::UnresolvedLocalRelation(Rc::new(vec![expressions]))
+      // SELECT without FROM evaluates the expressions over a single row that has no columns.
+      let row = LogicalPlan::UnresolvedLocalRelation(Rc::new(vec![Vec::new()]));
+      LogicalPlan::UnresolvedProject(Rc::new(expressions), Rc::new(row))
     };
 
     if self.matches(TokenType::ORDER)? {
@@ -988,7 +990,7 @@ pub mod tests {
   fn test_parser_literals() {
     assert_plan(
       "select 1, 1.2, -3.4, +5.6, '7.8', (9), true, FALSE, null;",
-      local(
+      select(
         vec![
           int(1),
           double(1.2),
@@ -1008,7 +1010,7 @@ pub mod tests {
   fn test_parser_literals_strings() {
     assert_plan(
       "select 'a', 'a b', 'a''b''c''d', 'a\"''b', '\"aa''s bb\"', 'quotes: ''\"''';",
-      local(
+      select(
         vec![
           string("a"),
           string("a b"),
@@ -1022,7 +1024,7 @@ pub mod tests {
 
     assert_plan(
       "select '', ' ', '''', '\"'",
-      local(
+      select(
         vec![
           string(""),
           string(" "),
@@ -1037,7 +1039,7 @@ pub mod tests {
   fn test_parser_expressions() {
     assert_plan(
       "select *, 1 * 2",
-      local(
+      select(
         vec![
           star(),
           multiply(int(1), int(2)),
@@ -1047,7 +1049,7 @@ pub mod tests {
 
     assert_plan(
       "select 1 + 2, (2 - 1) / 3 * 5, (2 - 1) / (3 * 5), 100000000000, 1e50;",
-      local(
+      select(
         vec![
           add(int(1), int(2)),
           multiply(
@@ -1080,10 +1082,10 @@ pub mod tests {
   #[test]
   fn test_parser_unary_chained() {
     // Note: "--" starts a comment in SQL, so chained minus requires spaces.
-    assert_plan("select - -1", local(vec![_minus(_minus(int(1)))]));
-    assert_plan("select ++1", local(vec![_plus(_plus(int(1)))]));
-    assert_plan("select -+1", local(vec![_minus(_plus(int(1)))]));
-    assert_plan("select +-1", local(vec![_plus(_minus(int(1)))]));
+    assert_plan("select - -1", select(vec![_minus(_minus(int(1)))]));
+    assert_plan("select ++1", select(vec![_plus(_plus(int(1)))]));
+    assert_plan("select -+1", select(vec![_minus(_plus(int(1)))]));
+    assert_plan("select +-1", select(vec![_plus(_minus(int(1)))]));
   }
 
   #[test]
@@ -1174,7 +1176,7 @@ pub mod tests {
   fn test_parser_expressions_identifier() {
     assert_plan(
       "select 1abc1",
-      local(
+      select(
         vec![
           alias(int(1), "abc1"),
         ]
@@ -1183,7 +1185,7 @@ pub mod tests {
 
     assert_plan(
       "select \"a b\", \"a \"\" b\", \"ab\"\"\"",
-      local(
+      select(
         vec![
           identifier("a b"),
           identifier("a \" b"),
@@ -1197,7 +1199,7 @@ pub mod tests {
   fn test_parser_expressions_chain() {
     assert_plan(
       "select a.b.c, 'a.b.c', \"a.b.c\", \"a\".\"b\".\"c\", \"a.b\".c",
-      local(
+      select(
         vec![
           qualified_identifier(vec!["a", "b"], "c"),
           string("a.b.c"),
@@ -1210,7 +1212,7 @@ pub mod tests {
 
     assert_plan(
       "select 1.2",
-      local(vec![double(1.2)]),
+      select(vec![double(1.2)]),
     );
   }
 
@@ -1218,12 +1220,12 @@ pub mod tests {
   fn test_parser_expressions_star() {
     assert_plan(
       "select *",
-      local(vec![star()]),
+      select(vec![star()]),
     );
 
     assert_plan(
       "select *, *",
-      local(vec![star(), star()]),
+      select(vec![star(), star()]),
     );
 
     assert_plan(
@@ -1233,7 +1235,7 @@ pub mod tests {
 
     assert_plan(
       "select s.t.*",
-      local(vec![qualified_star(vec!["s", "t"])]),
+      select(vec![qualified_star(vec!["s", "t"])]),
     );
   }
 
@@ -1295,7 +1297,7 @@ pub mod tests {
   fn test_parser_alias() {
     assert_plan(
       "select a as col1, b col2, c as col3, d col4;",
-      local(
+      select(
         vec![
           alias(identifier("a"), "col1"),
           alias(identifier("b"), "col2"),
@@ -1310,15 +1312,15 @@ pub mod tests {
   fn test_parser_expressions_cast() {
     assert_plan(
       "select cast(1 as bool)",
-      local(vec![cast(int(1), Type::BOOL)])
+      select(vec![cast(int(1), Type::BOOL)])
     );
     assert_plan(
       "select cast('1' as int)",
-      local(vec![cast(string("1"), Type::INT)])
+      select(vec![cast(string("1"), Type::INT)])
     );
     assert_plan(
       "select cast(foo as bigint)",
-      local(vec![cast(identifier("foo"), Type::BIGINT)])
+      select(vec![cast(identifier("foo"), Type::BIGINT)])
     );
   }
 
@@ -1383,7 +1385,7 @@ pub mod tests {
           star(),
         ],
         subquery(
-          local(
+          select(
             vec![
               alias(int(1), "a"),
               alias(int(2), "b"),
@@ -1401,7 +1403,7 @@ pub mod tests {
           qualified_star(vec!["foo"]),
         ],
         subquery(
-          local(
+          select(
             vec![
               alias(int(1), "a"),
               alias(int(2), "b"),
@@ -1667,7 +1669,7 @@ pub mod tests {
         Some("test_schema"),
         "test_table",
         vec![],
-        local(
+        select(
           vec![
             alias(int(1), "a"),
             alias(int(2), "b"),
@@ -1682,7 +1684,7 @@ pub mod tests {
         Some("test_schema"),
         "test_table",
         vec!["a".to_string(), "b".to_string()],
-        local(
+        select(
           vec![
             alias(int(1), "a"),
             alias(int(2), "b"),
@@ -1841,9 +1843,9 @@ pub mod tests {
     assert_plans(
       "select 1; select 2; select 3",
       vec![
-        local(vec![int(1)]),
-        local(vec![int(2)]),
-        local(vec![int(3)]),
+        select(vec![int(1)]),
+        select(vec![int(2)]),
+        select(vec![int(3)]),
       ],
     );
   }
@@ -1925,12 +1927,12 @@ pub mod tests {
   fn test_parser_concat() {
     assert_plan(
       "select 'a' || 'b'",
-      local(vec![concat(string("a"), string("b"))])
+      select(vec![concat(string("a"), string("b"))])
     );
 
     assert_plan(
       "select 'a' || 'b' || 'c'",
-      local(vec![concat(concat(string("a"), string("b")), string("c"))])
+      select(vec![concat(concat(string("a"), string("b")), string("c"))])
     );
   }
 
@@ -1939,31 +1941,31 @@ pub mod tests {
     // CAST must be usable inside arithmetic expressions, not just at the top level.
     assert_plan(
       "select 1 + cast(2 as bigint)",
-      local(vec![add(int(1), cast(int(2), Type::BIGINT))])
+      select(vec![add(int(1), cast(int(2), Type::BIGINT))])
     );
 
     assert_plan(
       "select cast(1 as bigint) * cast(2 as double)",
-      local(vec![multiply(cast(int(1), Type::BIGINT), cast(int(2), Type::DOUBLE))])
+      select(vec![multiply(cast(int(1), Type::BIGINT), cast(int(2), Type::DOUBLE))])
     );
 
     assert_plan(
       "select cast(a as text) || 'suffix'",
-      local(vec![concat(cast(identifier("a"), Type::TEXT), string("suffix"))])
+      select(vec![concat(cast(identifier("a"), Type::TEXT), string("suffix"))])
     );
   }
 
   #[test]
   fn test_parser_float_literals_are_double() {
     // All decimal and exponent literals must parse as DOUBLE (spec Rule 10.2).
-    assert_plan("select 1.0", local(vec![double(1.0)]));
-    assert_plan("select 1.5", local(vec![double(1.5)]));
-    assert_plan("select 0.001", local(vec![double(0.001)]));
-    assert_plan("select 1e3", local(vec![double(1e3)]));
-    assert_plan("select 1.5e-2", local(vec![double(1.5e-2)]));
+    assert_plan("select 1.0", select(vec![double(1.0)]));
+    assert_plan("select 1.5", select(vec![double(1.5)]));
+    assert_plan("select 0.001", select(vec![double(0.001)]));
+    assert_plan("select 1e3", select(vec![double(1e3)]));
+    assert_plan("select 1.5e-2", select(vec![double(1.5e-2)]));
     // Integer literals still parse as INT or BIGINT.
-    assert_plan("select 1", local(vec![int(1)]));
-    assert_plan("select 100000000000", local(vec![bigint(100000000000)]));
+    assert_plan("select 1", select(vec![int(1)]));
+    assert_plan("select 100000000000", select(vec![bigint(100000000000)]));
   }
 
   #[test]
@@ -2027,7 +2029,7 @@ pub mod tests {
     // Multiple WHEN branches with an ELSE.
     assert_plan(
       "select case when a = 1 then 'one' when a = 2 then 'two' else 'other' end",
-      local(vec![
+      select(vec![
         case_when(
           vec![
             (equals(identifier("a"), int(1)), string("one")),
@@ -2127,7 +2129,7 @@ pub mod tests {
   fn test_parser_order_by_without_from() {
     assert_plan(
       "select 1 order by 1",
-      sort(vec![sort_key(int(1), true, false)], local(vec![int(1)]))
+      sort(vec![sort_key(int(1), true, false)], select(vec![int(1)]))
     );
   }
 
@@ -2635,7 +2637,7 @@ pub mod tests {
         filter(equals(function("f", vec![identifier("a")]), int(1)), from(None, "test", None))
       )
     );
-    assert_plan("select f(1)", local(vec![function("f", vec![int(1)])]));
+    assert_plan("select f(1)", select(vec![function("f", vec![int(1)])]));
   }
 
   #[test]
